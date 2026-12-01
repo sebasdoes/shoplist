@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import type { Item, TripDecision } from './lib/db';
   import {
     activeItems,
@@ -16,7 +16,13 @@
     syncStatus, // live sync chip state (sync.ts setStatus → syncStatus store)
     reorderItems, // feature-004 (T006)
   } from './lib/stores';
-  import { moveItemToIndex, sequenceChanged, slotIndexAt, type RowRect } from './lib/drag';
+  import {
+  moveItemToIndex,
+  scrollVelocity,
+  sequenceChanged,
+  slotIndexAt,
+  type RowRect,
+} from './lib/drag';
   import { initSyncTriggers, runSync } from './lib/sync';
   import { initDb } from './lib/db';
   import { bootErr, bootStep, buildId } from './lib/diag';
@@ -50,8 +56,12 @@
   let dragId = $state<string | null>(null);
   let dragListId = $state('');
   let dragOrder = $state<string[]>([]);
-  /** Layout captured once at drag start: stable slot rectangles per unticked row. */
+  /** Layout captured once at drag start: stable slot rectangles per unticked
+   *  row, in DOCUMENT coordinates (immune to auto-scroll during the drag). */
   let rowRects = $state<RowRect[]>([]);
+  /** rAF handle for the edge auto-scroll loop while a drag is active. */
+  let scrollRaf = 0;
+  let dragPointerY = 0;
   let startOrder: string[] = [];
   /** The list <ul> — source of the unticked row rectangles for slot math. */
   let listContainer: HTMLUListElement | null = null;
@@ -70,14 +80,17 @@
       ...container.querySelectorAll<HTMLElement>('li[data-unticked="true"]'),
     ];
     if (rows.length < 2) return;
+    const scrollY = window.scrollY;
     rowRects = rows.map((el) => {
       const r = el.getBoundingClientRect();
-      return { top: r.top, bottom: r.bottom };
+      return { top: r.top + scrollY, bottom: r.bottom + scrollY };
     });
     dragId = id;
     dragListId = listId;
     dragOrder = untickedOrder;
     startOrder = untickedOrder;
+    dragPointerY = event.clientY;
+    startScrollLoop();
     // capture: pointermove/up keep flowing even when the pointer leaves the row
     (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
     window.addEventListener('pointermove', onDragMove);
@@ -85,9 +98,26 @@
     window.addEventListener('pointercancel', onDragEnd);
   }
 
+  /** Edge auto-scroll: keep scrolling while the drag pointer sits near the
+   *  viewport top/bottom (pointer-held drags can never reach off-screen rows
+   *  otherwise). Stops with the drag. */
+  function startScrollLoop(): void {
+    cancelAnimationFrame(scrollRaf);
+    const tick = () => {
+      if (!dragId) return;
+      const v = scrollVelocity(dragPointerY, window.innerHeight);
+      if (v !== 0) window.scrollBy(0, v);
+      scrollRaf = requestAnimationFrame(tick);
+    };
+    scrollRaf = requestAnimationFrame(tick);
+  }
+
   function onDragMove(event: PointerEvent): void {
     if (!dragId || event.pointerId === undefined) return;
-    const slot = slotIndexAt(rowRects, event.clientY);
+    dragPointerY = event.clientY;
+    // slots live in document space, so the pointer must too — otherwise any
+    // auto-scroll (or a user scroll) desynchronizes the preview
+    const slot = slotIndexAt(rowRects, event.clientY + window.scrollY);
     const next = moveItemToIndex(dragOrder, dragId, slot);
     if (sequenceChanged(dragOrder, next)) dragOrder = next; // live preview
   }
@@ -101,11 +131,14 @@
     const listId = dragListId;
     const moved = sequenceChanged(startOrder, finalOrder);
     dragId = null;
+    cancelAnimationFrame(scrollRaf);
     dragOrder = [];
     rowRects = [];
     startOrder = [];
     if (moved && listId) void reorderItems(listId, finalOrder); // ONE op per drop
   }
+
+  onDestroy(() => cancelAnimationFrame(scrollRaf));
 
   onMount(async () => {
     bootStep('onmount');

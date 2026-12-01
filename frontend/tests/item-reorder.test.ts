@@ -18,7 +18,9 @@ import {
   runSyncNow,
   setActiveList,
 } from '../src/lib/stores';
-import { moveItemToIndex, sequenceChanged, slotIndexAt, type RowRect } from '../src/lib/drag';
+import {
+  scrollVelocity,
+ moveItemToIndex, sequenceChanged, slotIndexAt, type RowRect } from '../src/lib/drag';
 import { configureTestApi, seedItem, seedList } from './helpers';
 import { clearPostMutationTimerForTests } from '../src/lib/sync';
 
@@ -386,3 +388,22 @@ describe('ItemRow drag handle (SSR)', () => {
 
 // keep the debounce timer from leaking into the next test
 clearPostMutationTimerForTests();
+
+describe('drag edge auto-scroll velocity', () => {
+  it('returns 0 in the middle of the viewport', () => {
+    expect(scrollVelocity(400, 800)).toBe(0);
+  });
+
+  it('ramps up toward the top edge (negative = scroll up)', () => {
+    expect(scrollVelocity(0, 800)).toBe(-16);
+    expect(scrollVelocity(36, 800)).toBeLessThan(0);
+    expect(scrollVelocity(36, 800)).toBeGreaterThan(-16);
+    expect(scrollVelocity(80, 800)).toBe(0); // just outside the 72px zone
+  });
+
+  it('ramps up toward the bottom edge (positive = scroll down)', () => {
+    expect(scrollVelocity(800, 800)).toBe(16);
+    expect(scrollVelocity(764, 800)).toBeGreaterThan(0);
+    expect(scrollVelocity(720, 800)).toBe(0); // just outside the 72px zone
+  });
+});

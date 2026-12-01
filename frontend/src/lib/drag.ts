@@ -36,3 +36,19 @@ export function moveItemToIndex(order: string[], id: string, index: number): str
 export function sequenceChanged(before: string[], after: string[]): boolean {
   return before.join('\u0000') !== after.join('\u0000');
 }
+
+
+/** Edge auto-scroll velocity (px/frame) for an active drag.
+ *  Within `edge` px of the top/bottom the scroll speeds up linearly to
+ *  `maxSpeed`; outside the zones the returned velocity is 0. Negative moves up. */
+export function scrollVelocity(
+  clientY: number,
+  viewportHeight: number,
+  edge: number = 72,
+  maxSpeed: number = 16,
+): number {
+  if (clientY <= edge) return -Math.round(maxSpeed * (1 - clientY / edge) * 100) / 100;
+  const fromBottom = viewportHeight - clientY;
+  if (fromBottom <= edge) return Math.round(maxSpeed * (1 - fromBottom / edge) * 100) / 100;
+  return 0;
+}
