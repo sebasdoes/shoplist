@@ -21,6 +21,10 @@ export interface ApiItem {
   /** feature-004 (schema v4): display rank for the active queue. Absent on
    * pre-v4 servers → the caller keeps its local value. */
   sort_order?: number;
+  /** v6 — synced ticking (docs/api.md): present on v6 servers; absent on
+   * pre-v6 servers → the caller keeps its local value. */
+  ticked?: boolean;
+  ticked_at?: string | null;
 }
 
 export interface AppliedEntry {

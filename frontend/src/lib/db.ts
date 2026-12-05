@@ -28,9 +28,14 @@ export interface Item {
    * lower renders first. Server-assigned on reorder; new items get min−1.
    * Rides the row — no structural IDB change; missing values read as 0. */
   sort_order: number;
-  // Local-only conveniences (never sent to the server):
+  /**
+   * Tick state (schema v6: `items.ticked` / `ticked_at` server columns + wire
+   * fields). Still feeds Trip done, but the pair now ALSO rides the
+   * upsert_item field-set so ticks sync cross-device.
+   */
   ticked: boolean;
   ticked_at: string | null;
+  /** Local-only: client-side creation timestamp for fresher() ordering. */
   local_created_at: string;
 }
 

@@ -18,8 +18,11 @@ def _fetch_item(conn: sqlite3.Connection, item_id: str) -> sqlite3.Row | None:
 
 
 def _bump(conn: sqlite3.Connection, item_id: str, status: str) -> None:
+    # v6: completed/dropped transitions also CLEAR the (now synced) tick state —
+    # the trip is the archiving event; nothing stays ticked across it.
     conn.execute(
-        "UPDATE items SET status = ?, updated_at = ?, rev = ? WHERE id = ?",
+        "UPDATE items SET status = ?, ticked = 0, ticked_at = NULL, updated_at = ?, rev = ? "
+        "WHERE id = ?",
         (status, db.stamp(), db.next_rev(conn), item_id),
     )
 

@@ -439,13 +439,30 @@ export async function reorderItems(listId: string, orderedIds: string[]): Promis
 
 // ---- US2: check-off + trip ----
 
-/** T027 — tick persists to IndexedDB immediately. The tick itself has no
- * server analogue in contracts/api.md; the ticked set feeds `Trip done`,
- * which is what the server receives as one mutation. */
+/** T027 — tick persists to IndexedDB immediately, THEN queues one upsert_item
+ * op carrying the ticked/ticked_at pair (schema v6 — ticking is synced
+ * cross-device per-field LWW; docs/api.md). saveItemEdit pattern: persist →
+ * enqueue → reload → requestBackgroundSync → schedulePostMutationSync. The
+ * ticked set still feeds `Trip done`, which is what the server receives as
+ * ONE trip mutation — the trip remains the archiving event. */
 export async function setTick(item: Item, ticked: boolean): Promise<void> {
   const now = new Date().toISOString();
-  await db.putItem({ ...item, ticked, ticked_at: ticked ? now : null });
+  const updated: Item = { ...item, ticked, ticked_at: ticked ? now : null };
+  await db.putItem(updated);
+  await db.enqueueOutbox({
+    op: 'upsert_item',
+    item: {
+      id: updated.id,
+      list_id: updated.list_id,
+      ticked: updated.ticked,
+      ticked_at: updated.ticked_at,
+    },
+    fields: ['ticked', 'ticked_at'],
+    ts: now,
+  });
   await reloadItems();
+  void requestBackgroundSync();
+  schedulePostMutationSync();
 }
 
 export async function toggleTick(item: Item): Promise<void> {

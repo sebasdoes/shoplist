@@ -17,8 +17,9 @@ def test_fresh_install_builds_v5(tmp_path):
         assert {"items", "lists", "history", "trips", "users", "sync_meta"} <= tables
 
         # v5 item shape: list_id + sort_order; NO name-dedupe unique index.
+        # v6 adds the synced tick pair.
         item_cols = {r[1] for r in conn.execute("PRAGMA table_info(items)")}
-        assert {"list_id", "sort_order", "name_key"} <= item_cols
+        assert {"list_id", "sort_order", "name_key", "ticked", "ticked_at"} <= item_cols
         list_cols = {r[1] for r in conn.execute("PRAGMA table_info(lists)")}
         assert "sort_order" in list_cols
         trip_cols = {r[1] for r in conn.execute("PRAGMA table_info(trips)")}
@@ -53,7 +54,8 @@ def test_v3_database_raises_runtime_error(tmp_path):
     try:
         db.connect(old)
     except RuntimeError as exc:
-        assert "too old for this image; restore from backup" in str(exc)
+        assert "schema v6 required" in str(exc)
+        assert "restore from backup" in str(exc)
     else:
         raise AssertionError("expected RuntimeError for a v%d database" % 3)
 
@@ -74,7 +76,8 @@ def test_schema_too_old_surfaces_as_500(tmp_path, monkeypatch):
     client = TestClient(create_app(db_path=old), raise_server_exceptions=False)
     r = client.post("/api/v1/sync/pull", json={"watermark": 0})
     assert r.status_code == 500
-    assert "too old for this image; restore from backup" in r.json()["detail"]
+    assert "schema v6 required" in r.json()["detail"]
+    assert "restore from backup" in r.json()["detail"]
 
 
 def test_migrate_is_idempotent(tmp_path):

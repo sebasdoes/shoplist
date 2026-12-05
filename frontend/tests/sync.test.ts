@@ -174,6 +174,122 @@ describe('sync loop (T020/T021)', () => {
     expect(await db.getState<number>('watermark')).toBe(30);
   });
 
+  it('pull applies partner ticks into local rows (v6 — ticking is synced)', async () => {
+    // no local row at all: a partner's ticked row arrives with the tick state
+    vi.stubGlobal(
+      'fetch',
+      routeFetch({
+        pull: () =>
+          Response.json({
+            watermark: 31,
+            items: [
+              {
+                id: 'srv-partner',
+                list_id: '00000000-0000-4000-8000-000000000001',
+                name: 'thee',
+                quantity: null,
+                note: null,
+                status: 'active',
+                staple: false,
+                tombstone: false,
+                created_by: 'user-b',
+                rev: 31,
+                sort_order: 0,
+                ticked: true,
+                ticked_at: '2026-12-05T09:15:00+00:00',
+              },
+            ],
+            history: [],
+          }),
+      }),
+    );
+
+    await pullChanges();
+    const row = await db.getItem('srv-partner');
+    expect(row?.ticked).toBe(true);
+    expect(row?.ticked_at).toBe('2026-12-05T09:15:00+00:00');
+
+    // partner unticked on her phone: the NEXT pull overwrites our tick state
+    vi.stubGlobal(
+      'fetch',
+      routeFetch({
+        pull: () =>
+          Response.json({
+            watermark: 32,
+            items: [
+              {
+                id: 'srv-partner',
+                list_id: '00000000-0000-4000-8000-000000000001',
+                name: 'thee',
+                quantity: null,
+                note: null,
+                status: 'active',
+                staple: false,
+                tombstone: false,
+                created_by: 'user-b',
+                rev: 32,
+                sort_order: 0,
+                ticked: false,
+                ticked_at: null,
+              },
+            ],
+            history: [],
+          }),
+      }),
+    );
+    await pullChanges();
+    expect((await db.getItem('srv-partner'))?.ticked).toBe(false);
+    expect((await db.getItem('srv-partner'))?.ticked_at).toBeNull();
+  });
+
+  it('a locally-pending tick op overlays the pull (outbox wins until confirmed)', async () => {
+    const item = seedItem({ id: 'srv-3', name: 'pasta', ticked: false });
+    await db.putItem(item);
+    // queue a tick (as setTick would)
+    await db.enqueueOutbox({
+      op: 'upsert_item',
+      item: {
+        id: item.id,
+        list_id: item.list_id,
+        ticked: true,
+        ticked_at: '2026-12-05T09:20:00+00:00',
+      },
+      fields: ['ticked', 'ticked_at'],
+      ts: new Date().toISOString(),
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      routeFetch({
+        pull: () =>
+          Response.json({
+            watermark: 33,
+            items: [
+              {
+                id: item.id,
+                name: 'pasta',
+                quantity: null,
+                note: null,
+                status: 'active',
+                staple: false,
+                tombstone: false,
+                created_by: 'srv',
+                rev: 33,
+                list_id: item.list_id,
+                sort_order: 0,
+              },
+            ],
+            history: [],
+          }),
+      }),
+    );
+
+    await pullChanges();
+    const row = await db.getItem('srv-3');
+    expect(row?.ticked).toBe(true);
+    expect(row?.ticked_at).toBe('2026-12-05T09:20:00+00:00');
+  });
+
   it('skips clobbering items covered by a locally queued trip decision', async () => {
     const item = seedItem({ id: 'srv-2', name: 'thee' });
     await db.putItem(item);

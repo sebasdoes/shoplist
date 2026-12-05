@@ -51,6 +51,12 @@ describe('trip done (T026)', () => {
     expect((await db.getItem(zeep.id))?.status).toBe('active');
     expect((await db.getItem(brood.id))?.status).toBe('dropped');
 
+    // the trip remains the archiving event: completed/dropped rows are unticked
+    expect((await db.getItem(koffie.id))?.ticked).toBe(false);
+    expect((await db.getItem(koffie.id))?.ticked_at).toBeNull();
+    expect((await db.getItem(thee.id))?.ticked).toBe(false);
+    expect((await db.getItem(brood.id))?.ticked).toBe(false);
+
     await loadStoresFromDb();
     expect(activeNames()).toEqual(['zeep']);
   });

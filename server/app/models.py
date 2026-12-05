@@ -43,6 +43,10 @@ class UpsertItem(BaseModel):
     note: str | None = None
     staple: bool | None = None
     tombstone: bool | None = None
+    # v6 — synced ticking: the ticked/ticked_at pair rides the per-field LWW
+    # field-set like every other item field.
+    ticked: bool | None = None
+    ticked_at: str | None = None
 
     @field_validator("name")
     @classmethod
@@ -241,6 +245,9 @@ class ItemOut(BaseModel):
     rev: int
     # v4: per-list display position for the ACTIVE queue (unused while ticked)
     sort_order: int = 0
+    # v6: synced tick state (per-field LWW; trips clear it)
+    ticked: bool = False
+    ticked_at: str | None = None
 
 
 class HistoryOut(BaseModel):
@@ -281,6 +288,9 @@ def _row_to_item(row: Any) -> ItemOut:
         created_by=row["created_by"],
         rev=row["rev"],
         sort_order=row["sort_order"],
+        # v6 — synced ticking (rows from a migrated DB always carry the columns)
+        ticked=bool(row["ticked"]),
+        ticked_at=row["ticked_at"],
     )
 
 

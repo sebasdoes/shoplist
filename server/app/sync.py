@@ -41,6 +41,8 @@ _FIELD_COLUMNS = {
     "note": "note",
     "staple": "staple",
     "tombstone": "tombstone",
+    "ticked": "ticked",
+    "ticked_at": "ticked_at",
 }
 
 
@@ -134,10 +136,15 @@ def upsert_apply(conn: sqlite3.Connection, item: UpsertItem, user: AuthUser) -> 
     # v4: new rows enter at the TOP of the queue; tombstone rows carry an
     # unused sort_order (they never display).
     sort_order = 0 if is_delete else top_insert_sort_order(conn, item.list_id)
+    # v6: a NEW row may already carry its tick state (e.g. an offline-created
+    # item that was ticked before its very first sync — the add and tick ride
+    # the outbox in order; the insert applies the tick fields with it).
+    ticked_value = 1 if ("ticked" in fields and item.ticked) else 0
+    ticked_at_value = item.ticked_at if "ticked_at" in fields else None
     conn.execute(
         "INSERT INTO items (id, list_id, name, name_key, quantity, note, status, staple, "
-        "created_by, created_at, updated_at, rev, tombstone, sort_order) "
-        "VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?)",
+        "created_by, created_at, updated_at, rev, tombstone, sort_order, ticked, ticked_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             item.id,
             item.list_id,
@@ -152,6 +159,8 @@ def upsert_apply(conn: sqlite3.Connection, item: UpsertItem, user: AuthUser) -> 
             rev,
             1 if is_delete else 0,
             sort_order,
+            ticked_value,
+            ticked_at_value,
         ),
     )
     return [_fetch_applied(_fetch_row(conn, item.id))]
@@ -179,6 +188,10 @@ def _apply_fields(
             value = 1 if item.staple else 0
         elif field == "tombstone":
             value = 1 if item.tombstone else 0
+        elif field == "ticked":
+            # ticks round: ticked rides the same per-field LWW whitelist as a
+            # synced pair with ticked_at.
+            value = 1 if item.ticked else 0
         else:
             value = getattr(item, field)
         assignments.append(f"{column} = ?")
@@ -294,9 +307,7 @@ def apply_reorder_lists(
     applied: list[AppliedList] = []
     for index, list_id in enumerate(payload):
         rev = db.next_rev(conn)
-        conn.execute(
-            "UPDATE lists SET sort_order = ?, rev = ? WHERE id = ?", (index, rev, list_id)
-        )
+        conn.execute("UPDATE lists SET sort_order = ?, rev = ? WHERE id = ?", (index, rev, list_id))
         row = conn.execute("SELECT * FROM lists WHERE id = ?", (list_id,)).fetchone()
         applied.append(_applied_list_row(row))
     return applied
@@ -335,9 +346,7 @@ def apply_reorder_items(
     applied: list[Applied] = []
     for index, item_id in enumerate(order):
         rev = db.next_rev(conn)
-        conn.execute(
-            "UPDATE items SET sort_order = ?, rev = ? WHERE id = ?", (index, rev, item_id)
-        )
+        conn.execute("UPDATE items SET sort_order = ?, rev = ? WHERE id = ?", (index, rev, item_id))
         applied.append(_fetch_applied(_fetch_row(conn, item_id)))
     return applied
 
@@ -393,9 +402,13 @@ def _handle_reorder_items(
     return apply_reorder_items(conn, mutation.list_id, mutation.order, user), [], None
 
 
-_OP_HANDLERS: dict[str, Callable[[sqlite3.Connection, Mutation, AuthUser], tuple[
-    list[Applied], list[AppliedList], TripResponse | None
-]]] = {
+_OP_HANDLERS: dict[
+    str,
+    Callable[
+        [sqlite3.Connection, Mutation, AuthUser],
+        tuple[list[Applied], list[AppliedList], TripResponse | None],
+    ],
+] = {
     "upsert_item": _handle_upsert_item,
     "trip": _handle_trip,
     "create_list": _handle_create_list,
@@ -467,9 +480,7 @@ def push(conn: sqlite3.Connection, request: PushRequest, user: AuthUser) -> Push
                         index=index, op=mutation.op, detail="internal error — see server logs"
                     )
                 )
-                logger.warning(
-                    "push-error index=%d op=%s error=%r", index, mutation.op, exc
-                )
+                logger.warning("push-error index=%d op=%s error=%r", index, mutation.op, exc)
         conn.execute("COMMIT")
     except BaseException:
         conn.execute("ROLLBACK")
@@ -489,9 +500,7 @@ def pull(conn: sqlite3.Connection, request: PullRequest) -> PullResponse:
     included."""
     watermark = request.watermark
     current = db.current_rev(conn)
-    rows = conn.execute(
-        "SELECT * FROM items WHERE rev > ? ORDER BY rev", (watermark,)
-    ).fetchall()
+    rows = conn.execute("SELECT * FROM items WHERE rev > ? ORDER BY rev", (watermark,)).fetchall()
 
     # contracts/api.md v2: watermark-0 snapshot includes ALL lists (tombstoned
     # ones too, so devices can retire their active selection).
@@ -502,9 +511,7 @@ def pull(conn: sqlite3.Connection, request: PullRequest) -> PullResponse:
             "SELECT * FROM lists WHERE rev > ? ORDER BY rev", (watermark,)
         ).fetchall()
 
-    history = conn.execute(
-        "SELECT * FROM history ORDER BY occurred_at DESC LIMIT 1000"
-    ).fetchall()
+    history = conn.execute("SELECT * FROM history ORDER BY occurred_at DESC LIMIT 1000").fetchall()
 
     return PullResponse(
         watermark=current,

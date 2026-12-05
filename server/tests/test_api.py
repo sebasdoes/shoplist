@@ -76,6 +76,8 @@ def test_pull_response_shape(client, auth):
         "created_by",
         "rev",
         "sort_order",  # v4: per-list display position
+        "ticked",  # v6: synced tick state
+        "ticked_at",  # v6: synced tick timestamp
     }
     for row in body["items"]:
         assert set(row.keys()) == item_fields

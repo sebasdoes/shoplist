@@ -265,8 +265,11 @@ function apiItemToLocal(row: ApiItem, existing?: Item): Item {
     // feature-004 (schema v4): the pull row carries the server-assigned order;
     // absent (pre-v4 server) → keep the local value, else 0.
     sort_order: row.sort_order ?? existing?.sort_order ?? 0,
-    ticked: existing?.ticked ?? false,
-    ticked_at: existing?.ticked_at ?? null,
+    // v6 — synced ticking: a v6 pull row carries the server tick state; absent
+    // (pre-v6 server) → keep the local value. Presence-checked (not ??): an
+    // explicit null ticked_at is a REAL uncheck and must overwrite.
+    ticked: row.ticked !== undefined ? row.ticked : (existing?.ticked ?? false),
+    ticked_at: row.ticked_at !== undefined ? row.ticked_at : (existing?.ticked_at ?? null),
     local_created_at: existing?.local_created_at ?? now,
   };
 }
@@ -287,6 +290,11 @@ function overlayPendingFields(server: Item, pendingUpserts: UpsertEntry[]): Item
         row.staple = e.item.staple;
       } else if (field === 'tombstone' && e.item.tombstone !== undefined) {
         row.tombstone = e.item.tombstone;
+      } else if (field === 'ticked' && e.item.ticked !== undefined) {
+        // v6 — locally-pending tick ops apply over server truth (the ticked
+        // pair rides together; the uncheck case is ticked=false, null).
+        row.ticked = e.item.ticked;
+        row.ticked_at = e.item.ticked_at ?? null;
       }
     }
   }

@@ -87,6 +87,46 @@ describe('stores (T021/T027/T029/T033)', () => {
     expect((await db.getItem(a.id))?.ticked).toBe(false);
   });
 
+  it('queues a tick mutation after persisting it (v6 — ticking is synced)', async () => {
+    // constitution I: the row must be IN IndexedDB before the outbox entry exists.
+    const a = await addItem({ name: 'koffie' });
+    const cleared = await db.getOutbox();
+    expect(cleared.filter((e) => e.op === 'upsert_item')).toHaveLength(1); // the add
+
+    await setTick(a, true);
+
+    const persisted = await db.getItem(a.id);
+    expect(persisted?.ticked).toBe(true);
+    expect(persisted?.ticked_at).toBeTruthy();
+
+    const tickEntry = (await db.getOutbox()).find(
+      (e) => e.op === 'upsert_item' && (e as { fields: string[] }).fields?.includes('ticked'),
+    ) as
+      | {
+          item: { id: string; list_id: string; ticked: boolean; ticked_at: string | null };
+          fields: string[];
+        }
+      | undefined;
+    expect(tickEntry).toBeDefined();
+    expect(tickEntry!.item.id).toBe(a.id);
+    expect(tickEntry!.item.list_id).toBe(a.list_id);
+    expect(tickEntry!.item.ticked).toBe(true);
+    expect(tickEntry!.item.ticked_at).toBe(persisted!.ticked_at);
+    expect(tickEntry!.fields).toEqual(['ticked', 'ticked_at']);
+
+    // the uncheck is the same op with the pair cleared
+    await setTick(a, false);
+    const uncheck = (await db.getOutbox())
+      .filter(
+        (e) => e.op === 'upsert_item' && (e as { fields: string[] }).fields?.includes('ticked'),
+      )
+      .pop() as { item: { id: string; ticked: boolean; ticked_at: string | null } };
+    expect(uncheck.item.id).toBe(a.id);
+    expect(uncheck.item.ticked).toBe(false);
+    expect(uncheck.item.ticked_at).toBeNull();
+    expect((await db.getItem(a.id))?.ticked).toBe(false); // persisted BEFORE enqueue
+  });
+
   it('queues a tombstone mutation on manual delete and hides the row (FR-012)', async () => {
     const a = await addItem({ name: 'koffie', staple: true });
     await deleteItem(a.id);

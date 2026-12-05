@@ -47,6 +47,7 @@ The client is offline-first: every mutation is written to IndexedDB before it to
 3. **Given** a tombstoned item, **When** another device pushes a field edit for the same id, **Then** the mutation is rejected in `rejected[]` (tombstone wins, no resurrection) and the rest of the batch commits.
 4. **Given** an item added while online, **When** it appears on partner devices, **Then** it enters at the top of the unticked queue.
 5. **Given** a drag on User A's phone, **When** the drop commits, **Then** User B's device shows the new order within ~10 seconds.
+6. **Given** User A ticks an item on her phone, **When** the tick syncs, **Then** User B's device shows the row ticked within ~10 seconds; **given** User B then unticks it, **When** that syncs, **Then** the row is unticked on User A's device too (newer write wins).
 
 ---
 
@@ -133,7 +134,8 @@ Long-press drag replaces drag handles on both the item list and the list drawer.
 - **FR-32**: Unauthenticated surfaces are ONLY: `GET /health`, `GET /api/v1/config`, and the diagnostics beacon `POST /api/v1/log` (the beacon's auth exception is approved — see constitution appendix). The beacon stores nothing; it prints one sanitized line to the server log.
 - **FR-33**: The beacon is hardened: fixed-window rate limit of 30 requests/min per client IP (X-Forwarded-For aware), a 4 KB body cap, control-chars/newlines neutralized before printing (anti log-forging), and `Retry-After` on the 429.
 - **FR-34**: Server push is SSE at `GET /api/v1/events?token=…` — EventSource cannot set headers, so the JWT rides the query string on the HTTPS endpoint; short-lived tokens limit exposure. A `changed` event carries no data; it only says "pull now" and `/sync/pull` enforces auth itself. The stream sends a keep-alive comment every ~20 s so proxies don't idle it out, and it CLOSES when the token expires.
-- **FR-35**: The database schema is FLAT v5 with NO migration chain: fresh installs build v5 directly; databases older than v5 are refused at startup with a restore-from-backup error.
+- **FR-35**: The database schema is FLAT v6: fresh installs build v6 directly; v5 databases upgrade in place (two added `items` columns — `ticked` INTEGER DEFAULT 0 and `ticked_at` TEXT) with data preserved; databases older than v5 are refused at startup with a "schema v6 required, restore from backup" error.
+- **FR-36**: Ticking is a synced per-item value (Items §2): a tick (check/uncheck) enqueues an `upsert_item` op carrying the `ticked` / `ticked_at` pair, which rides the normal per-field LWW push field-set; partner devices receive the tick state within seconds via the §1 triggers. `ticked_at` is null whenever the row is unticked. Ticks remain the INPUT to Trip done only — the trip (§4) is still the sole archiving event: applying bought/not_bought decisions clears the synced tick state server-side, and nothing is ever archived by a tick alone.
 
 **Acceptance scenarios**:
 
@@ -142,8 +144,9 @@ Long-press drag replaces drag handles on both the item list and the list drawer.
 3. **Given** a beacon body over 4 KB, **When** posted, **Then** it is refused, not printed.
 4. **Given** the JWKS rotated on Pocket ID, **When** a token with an unknown kid is verified, **Then** the server refreshes the JWKS and validates correctly; a persistently unknown kid is negative-cached for 60 s instead of hammering the IdP.
 5. **Given** an open SSE stream, **When** its token expires, **Then** the stream closes and the client falls back to the visible 5 s poll until re-auth.
-6. **Given** a server DB at schema v4, **When** the server starts, **Then** it refuses to run and directs the operator to restore from backup.
+6. **Given** a server DB at schema v4, **When** the server starts, **Then** it refuses to run and directs the operator to restore from backup (naming schema v6 as required).
 7. **Given** any authenticated API request without a valid token, **When** served, **Then** it is rejected 401.
+8. **Given** a v5 database, **When** the server starts, **Then** it upgrades in place (ticked/ticked_at columns added) and every existing item row is retained.
 
 ---
 

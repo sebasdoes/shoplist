@@ -1,17 +1,12 @@
-"""T002 — SQLite (WAL) helpers, flat schema v5 + version gate, global rev sequence.
+"""T002 — SQLite (WAL) helpers, flat schema v6 + version gate, global rev sequence.
 
-SCHEMA COLLAPSE (operator-approved): the v1–v5 incremental migration chain is
-replaced by one flat `_SCHEMA` constant describing the current v5 shapes:
-- items carry list_id + sort_order, tombstone-able, NO name-dedupe unique index
-  (constitution v1.3.0 — duplicates allowed per list; name_key stays, harmless,
-  still used for grouping);
-- lists carry sort_order; trips/history scoped by list_id.
-
-migrate() is a version gate inside ONE BEGIN IMMEDIATE transaction:
-- user_version 0 → build fresh v5 from _SCHEMA, seed, stamp user_version = 5;
-- user_version 5 → no-op;
-- anything else (1–4, pre-collapse images) → SchemaTooOldError, surfaced by
-  the app as a 500. There is no upgrade path: restore from backup.
+SCHEMA Version gate (operator-approved ticks round):
+- v6 adds synced ticking: items gain `ticked` (INTEGER, default 0) and
+  `ticked_at` (TEXT) — a per-field LWW-synced pair like every other field.
+- user_version 0 → build fresh v6; user_version 6 → no-op; user_version 5 →
+  two ALTER TABLE statements (+ user_version stamp); anything older
+  (1–4) → SchemaTooOldError, surfaced by the app as a 500. There is no
+  upgrade path below v5: restore from backup.
 """
 
 from __future__ import annotations
@@ -22,7 +17,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 DEFAULT_LIST_ID = "00000000-0000-4000-8000-000000000001"
 DEFAULT_LIST_NAME = "Boodschappen"
@@ -48,7 +43,9 @@ CREATE TABLE IF NOT EXISTS items (
     updated_at TEXT NOT NULL,
     rev INTEGER NOT NULL,
     tombstone INTEGER NOT NULL DEFAULT 0,
-    sort_order INTEGER NOT NULL DEFAULT 0
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    ticked INTEGER NOT NULL DEFAULT 0,
+    ticked_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_items_rev ON items(rev);
 
@@ -150,11 +147,12 @@ def _seed_default_list(conn: sqlite3.Connection) -> None:
 def migrate(conn: sqlite3.Connection) -> None:
     """Schema version gate, serialized by BEGIN IMMEDIATE.
 
-    Fresh (user_version 0) builds the full v5 schema + seed inside the
-    transaction; v5 is a no-op commit; older user_versions raise
-    SchemaTooOldError (→ FastAPI 500) — there is no incremental path anymore.
-    The lock + in-transaction version read means concurrent cold-start
-    connections cannot race the check (the second one blocks, then sees v5).
+    Fresh (user_version 0) builds the full v6 schema + seed inside the
+    transaction; v6 is a no-op commit; v5 DBs upgrade in place (two added
+    item columns for synced ticking); older user_versions raise
+    SchemaTooOldError (→ FastAPI 500) — there is no incremental path below
+    v5. The lock + in-transaction version read means concurrent cold-start
+    connections cannot race the check (the second one blocks, then sees v6).
     """
     conn.execute("BEGIN IMMEDIATE")
     try:
@@ -162,9 +160,18 @@ def migrate(conn: sqlite3.Connection) -> None:
         if current == SCHEMA_VERSION:
             conn.execute("COMMIT")  # release the lock; nothing to do
             return
+        if current == 5:
+            # v5 → v6 (operator-approved ticks round): two added columns, data
+            # untouched (ALTER TABLE ADD COLUMN keeps every row).
+            conn.execute("ALTER TABLE items ADD COLUMN ticked INTEGER NOT NULL DEFAULT 0")
+            conn.execute("ALTER TABLE items ADD COLUMN ticked_at TEXT")
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            conn.execute("COMMIT")
+            return
         if current != 0:
             raise SchemaTooOldError(
-                f"shoplist: DB schema v{current} too old for this image; restore from backup"
+                f"shoplist: DB schema v{current} too old — schema v{SCHEMA_VERSION} "
+                "required; restore from backup"
             )
         _run_script(conn, _SCHEMA)
         _seed_default_list(conn)

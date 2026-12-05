@@ -1,7 +1,7 @@
-# Shoplist — Consolidated Wire Contract (v5)
+# Shoplist — Consolidated Wire Contract (v6)
 
 **Canonical**: this file is the single wire contract; feature specs in `specs/archive/` are historical.
-**Base**: `https://shoplist.example.com/api/v1` · **Schema**: FLAT v5
+**Base**: `https://shoplist.example.com/api/v1` · **Schema**: FLAT v6
 **Last updated**: 2026-12-05
 
 ## Conventions
@@ -13,7 +13,7 @@
 
 ## Schema versioning
 
-FLAT v5, no migration chain. Fresh installs build v5 directly. A server starting against a DB older than v5 refuses to run with a restore-from-backup error.
+FLAT v6. Fresh installs build v6 directly; v5 databases upgrade in place (items gain the `ticked` / `ticked_at` columns; data preserved). A server starting against a DB older than v5 refuses to run with a "schema v6 required — restore from backup" error.
 
 ## Endpoints
 
@@ -28,7 +28,8 @@ Request:
   "mutations": [
     {"op": "upsert_item",    "item":    {"id": "uuid", "list_id": "uuid", "name": "koffie",
                                           "quantity": "2x", "note": "the small ones",
-                                          "staple": true, "tombstone": false}},
+                                          "staple": true, "tombstone": false,
+                                          "ticked": true, "ticked_at": "2026-12-05T09:15:00+00:00"}},
     {"op": "trip",           "trip":    {"id": "uuid", "list_id": "uuid",
                                           "decisions": [{"item_id": "uuid", "outcome": "bought"}
                                                       | {"outcome": "kept"} | {"outcome": "not_bought"}]}},
@@ -58,6 +59,7 @@ Push semantics:
 - `rejected[]` entries are inert: the batch still commits. The client drops the entry at `index`, beacons it, and moves on. Internal errors never leak exception text — `detail: "internal error — see server logs"`.
 - **AT MOST ONE trip mutation per push**: the server rejects extra `trip` ops via `rejected[]` with `detail: "only one trip per push"`. Trip application is atomic; duplicate trip id → `"duplicate": true`, no effects.
 - No dedupe machinery: every `upsert_item` echoes exactly ONE applied row; same-named items are independent rows; tombstones win; per-field LWW.
+- **Synced ticking (v6)**: `upsert_item` may carry `ticked` (boolean) and `ticked_at` (ISO timestamp, null when unticked) in its field-set. They ride the same per-field LWW as every other field (whichever push the server accepts last wins) and the pair is written together. `Pull` items always return both. Trip transitions to completed/dropped (bought / not_bought) CLEAR the pair server-side (`ticked` 0, `ticked_at` null) — the trip remains the archiving event; a tick alone never archives anything.
 - Items must reference a live list; trip decisions resolve within the trip's `list_id` only. Violations land in `rejected[]` (not a whole-batch 400).
 - `delete_list`: tombstones the list + cascades item tombstones, each item with its own rev. Last live list → rejected with detail "cannot delete the last list". Already-deleted list → no-op success.
 - `reorder_lists {order: [ids]}` / `reorder_items {list_id, order: [ids]}`: flat wire shape, full desired sequence. `reorder_lists`: every id must be a known live list (unknown/tombstoned → rejected). `reorder_items`: every id must be an ACTIVE, live item of THAT list; the client is the final authority and normally sends the complete active set (partial sequences are accepted — indices are assigned only to the listed ids; empty/duplicate order → 422 → rejected). Each assigned row bumps rev so SSE/pull propagate the order.
@@ -73,7 +75,8 @@ Request: `{"watermark": <int>}` — a fresh device sends `0`.
   "lists":   [ {"id": "...", "name": "Boodschappen", "tombstone": false, "rev": 90, "sort_order": 0} ],
   "items":   [ {"id": "...", "list_id": "...", "name": "...", "quantity": "...", "note": "...",
                 "status": "active", "staple": true, "tombstone": false,
-                "created_by": "...", "rev": 141, "sort_order": 3} ],
+                "created_by": "...", "rev": 141, "sort_order": 3,
+                "ticked": true, "ticked_at": "2026-12-05T09:15:00+00:00"} ],
   "history": [ {"id": "...", "name": "...", "quantity": "...", "note": "...",
                 "outcome": "bought", "actor": "...", "occurred_at": "...", "rev": 142} ]
 }
@@ -142,6 +145,7 @@ Pocket ID OIDC public client + PKCE — no client secret exists. The server vali
 
 ## Version history of this contract
 
+- **v6 (2026-12-05)** — synced ticking: `upsert_item` gains the `ticked` / `ticked_at` field pair; `/sync/pull` items gain them too (per-field LWW; trips clear the pair on completed/dropped). Server schema: flat v6 with the v5 → in-place upgrade (two added `items` columns); older DBs still refused ("schema v6 required — restore from backup").
 - **v5 (2026-12-05)** — schema collapsed to FLAT v5 (no migration chain, older DBs refused with restore-from-backup); wire cleanup: `merged_into`, `full_snapshot`, `include_history` removed; `rejected[]` per-mutation isolation final; beacon rate-limit/cap/sanitization + `Retry-After`; SSE `?token=` documented with keep-alive + expiry close.
 - **v1.3.0 (2026-11-21)** — auto-dedupe removed, duplicates allowed, per-mutation `rejected[]` introduced (replacing whole-batch 400).
 - **v1.2/v1.3-schema (2026-11-21)** — `reorder_lists`, `sort_order`, feature-003/004 ops, flat wire shapes.
