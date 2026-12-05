@@ -105,11 +105,16 @@
     if (press) {
       clearTimeout(press.timer);
       press = null;
+      detachPendingPressListeners();
     }
   }
 
   function detachPendingPressListeners(): void {
-    // no-op helper kept for symmetry with the add/remove pairs above
+    window.removeEventListener('pointermove', onPendingPressMove);
+    window.removeEventListener('pointerup', cancelPendingPress);
+    window.removeEventListener('pointercancel', cancelPendingPress);
+    window.removeEventListener('touchcancel', cancelPendingPress);
+    window.removeEventListener('contextmenu', preventDefaultWhileDragging);
   }
 
   function onListPointerDown(event: PointerEvent): void {
@@ -143,14 +148,15 @@
       const started = press;
       press = null;
       detachPendingPressListeners();
-      window.removeEventListener('pointermove', onPendingPressMove);
-      window.removeEventListener('pointerup', cancelPendingPress);
-      window.removeEventListener('pointercancel', cancelPendingPress);
-      window.removeEventListener('touchcancel', cancelPendingPress);
       if (!started) return;
       onHandleDown(started.id, started.listId, event, hitRowElement(container, started.id));
-    }, 500);
+    }, 420);
     press = { id: hitId, listId: hitItem.list_id, startX: event.clientX, startY: event.clientY, timer };
+    // suppress the Android long-press context menu from press time: Chrome
+    // fires its own gesture ~500ms in and pairs it with touchcancel — if it
+    // wins the race the DRAG dies right after pickup (seen on-device). The
+    // drag-start-time registration was too late.
+    window.addEventListener('contextmenu', preventDefaultWhileDragging);
     window.addEventListener('pointermove', onPendingPressMove);
     window.addEventListener('pointerup', cancelPendingPress);
     window.addEventListener('pointercancel', cancelPendingPress);
@@ -232,7 +238,7 @@
   }
 
   function preventDefaultWhileDragging(event: Event): void {
-    if (dragId) event.preventDefault();
+    if (dragId || press) event.preventDefault();
   }
 
   /** After a long-press drag the finger-up synthesizes a click on the row —
@@ -312,6 +318,7 @@
     window.removeEventListener('contextmenu', preventDefaultWhileDragging);
     window.removeEventListener('click', suppressDropClick, true);
     setTimeout(() => (dropClickSuppress = false), 700);
+    detachPendingPressListeners();
     const finalOrder = dragOrder;
     const listId = dragListId;
     const moved = sequenceChanged(startOrder, finalOrder);
