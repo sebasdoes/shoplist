@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { Item, TripDecision } from '../lib/db';
+  import { dialog } from '../lib/dialog';
 
   // T008 fix: the sheet receives the TICKED items themselves — each becomes a
   // 'bought' trip decision. Without them the trip never archives anything
@@ -28,7 +29,13 @@
   }
 </script>
 
-<div class="sheet-backdrop" role="dialog" aria-label="Trip done">
+<div
+  class="sheet-backdrop"
+  role="dialog"
+  aria-label="Trip done"
+  aria-modal="true"
+  use:dialog={{ onclose, closeOnBackdrop: true }}
+>
   <div class="sheet" role="document">
     {#if ticked.length === 0 && unticked.length === 0}
       <h2>Nothing to finish</h2>

@@ -22,23 +22,24 @@
     captureTops,
     moveItemToIndex,
     pickRow,
-    scrollVelocity,
     sequenceChanged,
-    slotIndexAt,
     type RowRect,
   } from './lib/drag';
+  import {
+    ghostGrabOffset,
+    ghostSettleDelta,
+    ghostTopAt,
+    nextScrollY,
+    pressHoldMs,
+    slotAtClientY,
+    wobbleExceeded,
+  } from './lib/drag-machine';
   import { initSyncTriggers, runSync } from './lib/sync';
   import { initDb } from './lib/db';
   import { bootErr, bootStep, buildId, logBreadcrumb } from './lib/log';
   import { bootstrapServices } from './lib/api';
   import { setDragActive } from './lib/drag-active';
-  import {
-    LONG_PRESS_MS,
-    WOBBLE_PX,
-    DROP_SUPPRESS_MS,
-    HOLE_HEIGHT_PX,
-    GHOST_INDENT_PX,
-  } from './lib/timings';
+  import { DROP_SUPPRESS_MS, HOLE_HEIGHT_PX } from './lib/timings';
   import * as oidc from './lib/oidc';
   import AddBar from './components/AddBar.svelte';
   import ItemRow from './components/ItemRow.svelte';
@@ -73,6 +74,10 @@
   /** rAF handle for the edge auto-scroll loop while a drag is active. */
   let scrollRaf = 0;
   let dragPointerY = 0;
+  /** Post-drop polite announcement: 'Reordered <name>' — once per commit,
+   *  never per preview move (drag a11y, wave 3). */
+  let reorderAnnouncement = $state<{ text: string; seq: number } | null>(null);
+  let announcementSeq = 0;
   /** feature-009: the lifted row is a fixed-position ghost clone following
    *  the finger; the list shows a blank half-height hole at the drop slot. */
   let ghost: HTMLElement | null = null;
@@ -164,7 +169,7 @@
       detachPendingPressListeners();
       if (!started) return;
       onHandleDown(started.id, started.listId, event, hitRowElement(container, started.id));
-    }, LONG_PRESS_MS);
+    }, pressHoldMs());
     press = {
       id: hitId,
       listId: hitItem.list_id,
@@ -190,10 +195,7 @@
   function onPendingPressMove(event: PointerEvent): void {
     if (!press) return;
     // a real scroll intent cancels the press (same wobble rule as rows)
-    if (
-      Math.abs(event.clientX - press.startX) > WOBBLE_PX ||
-      Math.abs(event.clientY - press.startY) > WOBBLE_PX
-    ) {
+    if (wobbleExceeded(press.startX, press.startY, event.clientX, event.clientY)) {
       cancelPendingPress();
     }
   }
@@ -228,10 +230,13 @@
     const liEl = hitRowElement(container, id);
     if (liEl) {
       const rect = liEl.getBoundingClientRect();
-      ghostGrabOffsetY = event.clientY - rect.top;
+      ghostGrabOffsetY = ghostGrabOffset(event.clientY, rect.top);
       const clone = liEl.cloneNode(true) as HTMLElement;
       clone.classList.remove('dragging');
       clone.classList.add('drag-ghost');
+      // the ghost is pure decoration: the live region announces the reorder,
+      // the hole + settle animation show the position — never expose it
+      clone.setAttribute('aria-hidden', 'true');
       clone.style.width = `${rect.width}px`;
       clone.style.left = `${rect.left}px`;
       clone.style.top = `${rect.top}px`;
@@ -294,8 +299,10 @@
     cancelAnimationFrame(scrollRaf);
     const tick = () => {
       if (!dragId) return;
-      const v = scrollVelocity(dragPointerY, window.innerHeight);
-      if (v !== 0) window.scrollBy(0, v);
+      // one auto-scroll frame: apply the edge velocity to the current offset,
+      // or stand still outside the zones (drag-machine.nextScrollY)
+      const next = nextScrollY(window.scrollY, dragPointerY, window.innerHeight);
+      if (next !== window.scrollY) window.scrollTo(0, next);
       scrollRaf = requestAnimationFrame(tick);
     };
     scrollRaf = requestAnimationFrame(tick);
@@ -304,8 +311,8 @@
   /** Shared preview update from a pointer/touch y (document-space slots). */
   function updateDragAt(clientY: number): void {
     dragPointerY = clientY;
-    if (ghost) ghost.style.top = `${clientY - ghostGrabOffsetY}px`;
-    const slot = slotIndexAt(rowRects, clientY + window.scrollY);
+    if (ghost) ghost.style.top = `${ghostTopAt(clientY, ghostGrabOffsetY)}px`;
+    const slot = slotAtClientY(rowRects, clientY, window.scrollY);
     const next = moveItemToIndex(dragOrder, dragId!, slot);
     if (sequenceChanged(dragOrder, next)) dragOrder = next; // live preview
   }
@@ -375,6 +382,14 @@
     // preview (committedPreview) until the store catches up — no snap-back
     committedPreview = finalOrder;
     const commit = moved && listId ? reorderItems(listId, finalOrder) : null;
+    if (commit) {
+      // successful drop commit → ONE polite announcement (drag a11y)
+      const droppedItem = untickedById.get(droppedId);
+      if (droppedItem) {
+        announcementSeq += 1;
+        reorderAnnouncement = { text: `Reordered ${droppedItem.name}`, seq: announcementSeq };
+      }
+    }
     commit?.then(() => setTimeout(() => (committedPreview = null), 300));
     dragId = null;
     // A6 — drag over: any sync-complete reload deferred during the drag runs now
@@ -409,8 +424,10 @@
     const slot = listContainer?.querySelector<HTMLElement>(`li[data-id="${CSS.escape(id)}"]`);
     const cur = g.getBoundingClientRect();
     const target = slot?.getBoundingClientRect();
-    const dx = target ? target.left + GHOST_INDENT_PX - cur.left : 0;
-    const dy = target ? target.top - cur.top : 0;
+    const { dx, dy } = ghostSettleDelta(
+      { left: cur.left, top: cur.top },
+      target ? { left: target.left, top: target.top } : null,
+    );
     g.animate(
       [
         { transform: 'translate(0, 0)', opacity: 0.85 },
@@ -557,10 +574,7 @@
         aria-label="Lists"
         aria-haspopup="true"
         aria-expanded={menuOpen}
-        onclick={(e) => {
-          // blur immediately so the browser's focus highlight does not linger
-          // while the drawer slides over the header
-          (e.currentTarget as HTMLButtonElement).blur();
+        onclick={() => {
           menuOpen = true;
         }}
       >
@@ -655,5 +669,14 @@
         historyOpen = true;
       }}
     />
+  {/if}
+
+  <!-- drag a11y: ONE polite live region announcing 'Reordered <name>' once per
+       drop commit. {#key} remounts the region per announcement so identical
+       item names re-announce instead of being swallowed. -->
+  {#if reorderAnnouncement}
+    {#key reorderAnnouncement.seq}
+      <div class="visually-hidden" aria-live="polite">{reorderAnnouncement.text}</div>
+    {/key}
   {/if}
 {/if}

@@ -47,9 +47,7 @@
       disabled={!/^-?\d+/.test(item.quantity ?? '')}
       onclick={() => onqty(item, -1)}>−</button
     >
-    <span class="qty" role="spinbutton" aria-label={`Amount of ${item.name}`}
-      >{item.quantity ?? '1'}</span
-    >
+    <span class="qty" aria-label={`Amount of ${item.name}`}>{item.quantity ?? '1'}</span>
     <button
       type="button"
       class="step"

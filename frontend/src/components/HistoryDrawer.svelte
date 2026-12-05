@@ -5,6 +5,7 @@
   import { rankSuggestions, type Suggestion } from '../lib/rank';
   import type { HistoryEntry } from '../lib/db';
   import { useUndoToast } from '../lib/undo-toast';
+  import { dialog } from '../lib/dialog';
 
   let { onclose }: { onclose: () => void } = $props();
 
@@ -41,7 +42,7 @@
   }
 </script>
 
-<div class="drawer" role="dialog" aria-label="History">
+<div class="drawer" role="dialog" aria-modal="true" aria-label="History" use:dialog={{ onclose }}>
   <header class="drawer-head">
     <h2>History</h2>
     <button class="btn-ghost" onclick={onclose}>Close</button>

@@ -15,6 +15,7 @@
   } from '../lib/stores';
   import { onDestroy } from 'svelte';
   import { useUndoToast } from '../lib/undo-toast';
+  import { dialog } from '../lib/dialog';
 
   // feature-003 (T007): the drawer owns the account section (name + Sign out).
   // feature-005: history access lives here too (main screen footer keeps only Trip done).
@@ -89,7 +90,7 @@
 
 <button class="menu-backdrop" aria-label="Close lists menu" tabindex="-1" onclick={onclose}
 ></button>
-<nav class="menu-drawer" aria-label="Lists">
+<nav class="menu-drawer" aria-label="Lists" aria-modal="true" use:dialog={{ onclose }}>
   {#if $userStore}
     <!-- feature-005: account section shows only History (left, was the user's
          name) + Sign out (right) — no name display. -->

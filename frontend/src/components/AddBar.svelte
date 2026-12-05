@@ -9,6 +9,10 @@
 
   let name = $state('');
   let error = $state<string | null>(null);
+  // Wave-3 a11y: keyboard navigation over the typeahead matches — ArrowUp/Down
+  // move the active option (highlighted + aria-selected), Enter picks it
+  // instead of submitting the form.
+  let activeMatch = $state<number | null>(null);
 
   // feature-006: type-to-search over history. Typing 'big' suggests
   // 'Big American Texas'; tapping fills the add with the remembered name and
@@ -39,6 +43,29 @@
     error = null;
     onadd(s.name, s.quantity ?? '1');
     name = '';
+    activeMatch = null;
+  }
+
+  /** Typing invalidates the previously active option. */
+  function onNameInput() {
+    error = null;
+    activeMatch = null;
+  }
+
+  /** Arrow keys walk the option list; Enter picks the active option. */
+  function onNameKeydown(event: KeyboardEvent) {
+    if (!showMatches) return;
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      activeMatch = activeMatch === null ? 0 : Math.min(activeMatch + 1, matches.length - 1);
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      activeMatch = activeMatch === null ? matches.length - 1 : Math.max(activeMatch - 1, 0);
+    } else if (event.key === 'Enter' && activeMatch !== null) {
+      event.preventDefault(); // pick the highlighted match, not the raw text
+      const s = matches[activeMatch];
+      if (s) pick(s);
+    }
   }
 </script>
 
@@ -49,15 +76,26 @@
     aria-label="Item name"
     placeholder="Add an item…"
     bind:value={name}
-    oninput={() => (error = null)}
+    oninput={onNameInput}
+    onkeydown={onNameKeydown}
+    aria-controls="add-typeahead"
+    aria-activedescendant={activeMatch !== null ? `add-typeahead-${activeMatch}` : undefined}
   />
   <button type="submit" class="btn-primary">Add</button>
   {#if error}<p class="error" role="alert">{error}</p>{/if}
   {#if showMatches}
-    <ul class="typeahead" role="listbox" aria-label="History matches">
-      {#each matches as s (s.nameKey)}
+    <ul class="typeahead" role="listbox" id="add-typeahead" aria-label="History matches">
+      {#each matches as s, i (s.nameKey)}
         <li>
-          <button type="button" class="match" onclick={() => pick(s)}>
+          <button
+            type="button"
+            class="match"
+            class:active={activeMatch === i}
+            id={`add-typeahead-${i}`}
+            role="option"
+            aria-selected={activeMatch === i}
+            onclick={() => pick(s)}
+          >
             <span class="name">{s.name}</span>
             {#if s.quantity}<span class="qty">{s.quantity}</span>{/if}
             {#if s.note}<span class="note">{s.note}</span>{/if}
@@ -108,6 +146,11 @@
     padding: 0.35rem 0.75rem;
     color: var(--ink);
     font-size: 0.9rem;
+  }
+  /* keyboard-highlighted typeahead option (ArrowUp/Down navigation) */
+  .match.active {
+    border-color: var(--brand);
+    color: var(--brand);
   }
   .match .qty {
     color: var(--muted);

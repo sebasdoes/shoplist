@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { Item } from '../lib/db';
   import { MAX_NOTE, MAX_NAME, MAX_QUANTITY, nameKey } from '../lib/validate';
+  import { dialog } from '../lib/dialog';
 
   let {
     item,
@@ -57,7 +58,13 @@
   }
 </script>
 
-<div class="sheet-backdrop" role="dialog" aria-label="Edit item">
+<div
+  class="sheet-backdrop"
+  role="dialog"
+  aria-label="Edit item"
+  aria-modal="true"
+  use:dialog={{ onclose, closeOnBackdrop: true }}
+>
   <div class="sheet" role="document">
     <h2>Edit item</h2>
 

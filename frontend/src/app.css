@@ -167,6 +167,21 @@ textarea::placeholder {
   padding: 1rem 1.25rem calc(2rem + env(safe-area-inset-bottom, 0px));
 }
 
+/* drag a11y (wave 3): visually hidden but available to screen readers —
+   the 'Reordered <name>' aria-live announcement region */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  border: 0;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
 .snackbar {
   position: fixed;
   left: 50%;
