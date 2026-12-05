@@ -4,6 +4,7 @@
 // (display name).
 import * as db from './db';
 import { config, loadRuntimeConfig } from './config';
+import { logBreadcrumb } from './log';
 
 const SESSION_KEY = 'session';
 const VERIFIER_KEY = 'pkce_code_verifier';
@@ -181,7 +182,9 @@ async function saveTokens(t: TokenResponse): Promise<Session> {
     sub ||
     'Household member';
   // First name only: the list header shows who's shopping, not their full name.
-  const name = raw.includes('@') ? raw.split('@')[0].split('.')[0] : raw.trim().split(/\s+/)[0] || raw;
+  const name = raw.includes('@')
+    ? raw.split('@')[0].split('.')[0]
+    : raw.trim().split(/\s+/)[0] || raw;
   // Client clock is only used to decide when to *proactively* refresh;
   // ordering/conflicts remain server-stamped (constitution IV).
   const exp =
@@ -227,7 +230,7 @@ export async function handleRedirectIfPresent(): Promise<boolean> {
   if (oidcError) {
     const msg = `oidc_error ${oidcError}: ${params.get('error_description') ?? ''}`;
     console.error(msg);
-    void import('./log').then((m) => m.logBreadcrumb(msg));
+    void logBreadcrumb(msg);
     if (typeof history !== 'undefined') {
       history.replaceState(null, '', location.pathname);
     }
@@ -238,9 +241,7 @@ export async function handleRedirectIfPresent(): Promise<boolean> {
   const expected = await db.getState<string>(STATE_KEY);
   const returned = params.get('state');
   if (!expected || !returned || returned !== expected) {
-    void import('./log').then((m) =>
-      m.logBreadcrumb(`state-mismatch returned=${returned ?? 'none'}`),
-    );
+    void logBreadcrumb(`state-mismatch returned=${returned ?? 'none'}`);
     if (typeof history !== 'undefined') {
       history.replaceState(null, '', location.pathname);
     }
@@ -264,7 +265,7 @@ export async function handleRedirectIfPresent(): Promise<boolean> {
   } catch (e) {
     const msg = `token-exchange-failed ${e instanceof Error ? `${e.name}: ${e.message}` : String(e)}`;
     console.error(msg);
-    void import('./log').then((m) => m.logBreadcrumb(msg));
+    void logBreadcrumb(msg);
     // Mark the code consumed anyway: a retry of this URL can never succeed and
     // would only 400 again; the user signs in fresh instead of dead-ending.
     await db.setState('oidc_consumed_code', code);

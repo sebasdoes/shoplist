@@ -13,24 +13,32 @@
     completeTrip,
     loadStoresFromDb,
     wireStoresToSync,
+    flushPendingStoreReload,
     syncStatus, // live sync chip state (sync.ts setStatus → syncStatus store)
     reorderItems, // feature-004 (T006)
   } from './lib/stores';
   import {
-  animateRowShifts,
-  captureTops,
-  moveItemToIndex,
-  pickRow,
-  scrollVelocity,
-  sequenceChanged,
-  slotIndexAt,
-  type RowRect,
-} from './lib/drag';
+    animateRowShifts,
+    captureTops,
+    moveItemToIndex,
+    pickRow,
+    scrollVelocity,
+    sequenceChanged,
+    slotIndexAt,
+    type RowRect,
+  } from './lib/drag';
   import { initSyncTriggers, runSync } from './lib/sync';
   import { initDb } from './lib/db';
-  import { bootErr, bootStep, buildId } from './lib/diag';
-  import { logBreadcrumb } from './lib/log';
-  import { bootstrapServices } from './lib/bootstrap';
+  import { bootErr, bootStep, buildId, logBreadcrumb } from './lib/log';
+  import { bootstrapServices } from './lib/api';
+  import { setDragActive } from './lib/drag-active';
+  import {
+    LONG_PRESS_MS,
+    WOBBLE_PX,
+    DROP_SUPPRESS_MS,
+    HOLE_HEIGHT_PX,
+    GHOST_INDENT_PX,
+  } from './lib/timings';
   import * as oidc from './lib/oidc';
   import AddBar from './components/AddBar.svelte';
   import ItemRow from './components/ItemRow.svelte';
@@ -51,11 +59,11 @@
   const untickedItems = $derived($activeItems.filter((i) => !i.ticked));
   const tickedItems = $derived($activeItems.filter((i) => i.ticked));
 
-  // ---- feature-004 (T006): pointer-drag reorder of the unticked queue ----
-  // The drag starts ONLY from the grip handle (ItemRow), captures the pointer,
-  // and re-renders the list live as the pointer crosses row gaps. Touch and
-  // mouse ride the same Pointer Events path. Long-press edit (on .item-main)
-  // and the tick checkbox never see handle drags.
+  // ---- feature-004/007/008 (T006): pointer-drag reorder of the unticked queue ----
+  // The drag starts ONLY from a list-level long-press (gap-tolerant pickup;
+  // the grip-handle mode was deleted), captures the pointer, and re-renders
+  // the list live as the pointer crosses row gaps. Touch and mouse ride the
+  // same path; the tick checkbox and qty steppers own their own gestures.
   let dragId = $state<string | null>(null);
   let dragListId = $state('');
   let dragOrder = $state<string[]>([]);
@@ -84,29 +92,17 @@
   const untickedDisplay = $derived(
     dragId
       ? dragOrder
-      : committedPreview &&
-          committedPreview.join('\u0000') !== untickedOrder.join('\u0000')
+      : committedPreview && committedPreview.join('\u0000') !== untickedOrder.join('\u0000')
         ? committedPreview
         : untickedOrder,
   );
   const untickedById = $derived(new Map(untickedItems.map((i) => [i.id, i])));
-  const tickedRows = $derived($activeItems.filter((i) => i.ticked));
-
-  /** feature-007 — true: long-press on an item body starts the drag (grip
-   *  handle removed). Flip to false to restore the grip-handle UX unchanged. */
-  const DRAG_FROM_LONG_PRESS = true;
 
   /** During an active drag, cancel native touch scrolling: mid-gesture
    *  scrolling would fire pointercancel and abort the drag (long presses
    *  cannot pre-claim touch-action, so this is the reliable block). */
   function blockScrollDuringDrag(event: TouchEvent): void {
     if (dragId) event.preventDefault();
-  }
-
-  let dragLogSeq = 0;
-  let dragMoveCount = 0;
-  function dragLog(msg: string): void {
-    void logBreadcrumb(`drag#${++dragLogSeq} ${msg}`);
   }
 
   /** Pending long-press at LIST level (feature-008: gap-tolerant pickup).
@@ -122,7 +118,6 @@
 
   function cancelPendingPress(): void {
     if (press) {
-      dragLog('press-cancel');
       clearTimeout(press.timer);
       press = null;
       detachPendingPressListeners();
@@ -138,7 +133,7 @@
   }
 
   function onListPointerDown(event: PointerEvent): void {
-    if (!DRAG_FROM_LONG_PRESS || dragId || press) return;
+    if (dragId || press) return; // already dragging / press pending
     committedPreview = null;
     if (event.button !== 0) return;
     const container = listContainer;
@@ -147,9 +142,7 @@
     // buttons and inputs own their own gestures — never hijack them
     if (target.closest('.tick, .step, .qty-side, button.tick, button.step')) return;
 
-    const rows = [
-      ...container.querySelectorAll<HTMLElement>('li[data-unticked="true"]'),
-    ];
+    const rows = [...container.querySelectorAll<HTMLElement>('li[data-unticked="true"]')];
     if (rows.length < 2) return;
     const hitId = pickRow(
       event.clientY,
@@ -169,12 +162,16 @@
       const started = press;
       press = null;
       detachPendingPressListeners();
-      dragLog('press-fire');
       if (!started) return;
       onHandleDown(started.id, started.listId, event, hitRowElement(container, started.id));
-    }, 420);
-    dragLog(`press-start ${event.pointerType} y=${event.clientY}`);
-    press = { id: hitId, listId: hitItem.list_id, startX: event.clientX, startY: event.clientY, timer };
+    }, LONG_PRESS_MS);
+    press = {
+      id: hitId,
+      listId: hitItem.list_id,
+      startX: event.clientX,
+      startY: event.clientY,
+      timer,
+    };
     // suppress the Android long-press context menu from press time: Chrome
     // fires its own gesture ~500ms in and pairs it with touchcancel — if it
     // wins the race the DRAG dies right after pickup (seen on-device). The
@@ -192,8 +189,11 @@
 
   function onPendingPressMove(event: PointerEvent): void {
     if (!press) return;
-    // a real scroll intent cancels the press (same 8px wobble rule as rows)
-    if (Math.abs(event.clientX - press.startX) > 8 || Math.abs(event.clientY - press.startY) > 8) {
+    // a real scroll intent cancels the press (same wobble rule as rows)
+    if (
+      Math.abs(event.clientX - press.startX) > WOBBLE_PX ||
+      Math.abs(event.clientY - press.startY) > WOBBLE_PX
+    ) {
       cancelPendingPress();
     }
   }
@@ -208,9 +208,7 @@
     if (dragId || event.button !== 0) return; // already dragging / non-primary
     const container = listContainer;
     if (!container || untickedOrder.length < 2) return; // nothing to rearrange
-    const rows = [
-      ...container.querySelectorAll<HTMLElement>('li[data-unticked="true"]'),
-    ];
+    const rows = [...container.querySelectorAll<HTMLElement>('li[data-unticked="true"]')];
     if (rows.length < 2) return;
     const scrollY = window.scrollY;
     rowRects = rows.map((el) => {
@@ -222,6 +220,8 @@
     dragOrder = untickedOrder;
     startOrder = untickedOrder;
     dragPointerY = event.clientY;
+    // A6 — let stores.ts defer the sync-complete reload until the drop
+    setDragActive(true);
     // clear any accidental selection the press created (belt for ::selection)
     window.getSelection?.().removeAllRanges();
     // lift: clone the row out of the list as a floating ghost
@@ -239,7 +239,6 @@
       ghost = clone;
     }
     startScrollLoop();
-    dragLog(`drag-start ${event.pointerType}`);
     if (event.pointerType === 'touch') {
       // touch: the browser will pointercancel us at long-press time — ride
       // the un-hijackable touch stream instead (capture is useless here)
@@ -247,13 +246,13 @@
       window.addEventListener('touchend', onTouchEndDrag);
       window.addEventListener('touchcancel', onTouchCancelDrag);
       window.addEventListener('contextmenu', preventDefaultWhileDragging);
-    window.addEventListener('click', suppressDropClick, true);
-    dropClickSuppress = true;
+      window.addEventListener('click', suppressDropClick, true);
+      dropClickSuppress = true;
     } else {
       // capture: pointermove/up keep flowing even when the pointer leaves the
       // row. For long-press drags the element must be handed over explicitly —
       // event.currentTarget is nulled when dispatch ends.
-      const cap = (captureEl ?? (event.currentTarget as HTMLElement | null));
+      const cap = captureEl ?? (event.currentTarget as HTMLElement | null);
       cap?.setPointerCapture(event.pointerId);
       window.addEventListener('pointermove', onDragMove);
       window.addEventListener('pointerup', onDragEnd);
@@ -266,7 +265,6 @@
 
   function preventDefaultWhileDragging(event: Event): void {
     if (dragId || press) {
-      void logBreadcrumb(`drag#ctx contextmenu prevented (inDrag=${!!dragId})`);
       event.preventDefault();
     }
   }
@@ -275,9 +273,6 @@
    *  block the event itself while a press or drag is live. */
   function selectstartGuard(event: Event): void {
     if (dragId || press) event.preventDefault();
-  }
-  if (typeof window !== 'undefined') {
-    window.addEventListener('selectstart', selectstartGuard);
   }
 
   /** After a long-press drag the finger-up synthesizes a click on the row —
@@ -332,7 +327,6 @@
   function onTouchMoveDrag(event: TouchEvent): void {
     if (!dragId) return;
     event.preventDefault(); // block native scroll (would otherwise cancel us)
-    if (++dragMoveCount % 5 === 0) dragLog(`move ${dragMoveCount} y=${event.touches[0]!.clientY}`);
     const before = listContainer ? captureTops(listContainer) : null;
     updateDragAt(event.touches[0]!.clientY);
     requestAnimationFrame(() => {
@@ -343,16 +337,13 @@
   function onPointerCancelDrag(event: PointerEvent): void {
     // touch drags continue via the touch-event path; a chrome pointercancel
     // at long-press time must NOT abort them
-    dragLog(`pointercancel ${event.pointerType} -> ${event.pointerType === 'touch' ? 'ignored' : 'end'}`);
     if (event.pointerType !== 'touch') onDragEnd(event);
   }
 
   const onTouchEndDrag = () => {
-    dragLog('touchend -> drop');
     onDragEnd();
   };
   const onTouchCancelDrag = () => {
-    dragLog('TOUCHCANCEL -> drop');
     onDragEnd();
   };
 
@@ -367,12 +358,11 @@
     window.removeEventListener('touchcancel', onTouchCancelDrag);
     window.removeEventListener('contextmenu', preventDefaultWhileDragging);
     window.removeEventListener('click', suppressDropClick, true);
-    setTimeout(() => (dropClickSuppress = false), 700);
+    setTimeout(() => (dropClickSuppress = false), DROP_SUPPRESS_MS);
     detachPendingPressListeners();
     const finalOrder = dragOrder;
     const listId = dragListId;
     const moved = sequenceChanged(startOrder, finalOrder);
-    dragLog(`drag-end moved=${moved}`);
     // choreography: capture the hole-state layout first, then lift state —
     // the ghost flies into the slot & fades, the hole expands back into the
     // real row, and every other row slides to its new spot (FLIP)
@@ -387,6 +377,9 @@
     const commit = moved && listId ? reorderItems(listId, finalOrder) : null;
     commit?.then(() => setTimeout(() => (committedPreview = null), 300));
     dragId = null;
+    // A6 — drag over: any sync-complete reload deferred during the drag runs now
+    setDragActive(false);
+    void flushPendingStoreReload();
     cancelAnimationFrame(scrollRaf);
     dragOrder = [];
     rowRects = [];
@@ -395,8 +388,8 @@
       if (listContainer && beforeHole) animateRowShifts(listContainer, beforeHole, null);
       if (holeEl) {
         const h = holeEl.getBoundingClientRect().height;
-        if (Math.abs(h - 30) > 1) {
-          holeEl.animate([{ height: '30px' }, { height: `${h}px` }], {
+        if (Math.abs(h - HOLE_HEIGHT_PX) > 1) {
+          holeEl.animate([{ height: `${HOLE_HEIGHT_PX}px` }, { height: `${h}px` }], {
             duration: 180,
             easing: 'cubic-bezier(0.2, 0.8, 0.25, 1)',
           });
@@ -413,12 +406,10 @@
     if (!ghost) return;
     const g = ghost;
     ghost = null;
-    const slot = listContainer?.querySelector<HTMLElement>(
-      `li[data-id="${CSS.escape(id)}"]`,
-    );
+    const slot = listContainer?.querySelector<HTMLElement>(`li[data-id="${CSS.escape(id)}"]`);
     const cur = g.getBoundingClientRect();
     const target = slot?.getBoundingClientRect();
-    const dx = target ? target.left + 14 - cur.left : 0;
+    const dx = target ? target.left + GHOST_INDENT_PX - cur.left : 0;
     const dy = target ? target.top - cur.top : 0;
     g.animate(
       [
@@ -434,6 +425,14 @@
   onDestroy(() => {
     cancelAnimationFrame(scrollRaf);
     ghost?.remove();
+    // A6 — a mid-drag component teardown must not wedge the reload gate
+    setDragActive(false);
+    window.removeEventListener('selectstart', selectstartGuard);
+    window.removeEventListener('contextmenu', preventDefaultWhileDragging);
+    window.removeEventListener('pointermove', onPendingPressMove);
+    window.removeEventListener('pointerup', cancelPendingPress);
+    window.removeEventListener('pointercancel', cancelPendingPress);
+    window.removeEventListener('touchcancel', cancelPendingPress);
   });
 
   onMount(async () => {
@@ -441,9 +440,22 @@
     // sync-complete → stores reload is wired ONCE, inside stores.ts
     // (wireStoresToSync) — no duplicate onSyncComplete registration here.
     wireStoresToSync();
+    // text-selection guard lives exactly as long as the component does
+    window.addEventListener('selectstart', selectstartGuard);
     await initDb();
     bootStep('db-opened');
     bootstrapServices();
+    // Dedupe: the success path and the recoverable-failure path both activate
+    // an existing session the same way (G12).
+    const activateSession = (session: { sub: string; name: string }, hasToken: boolean) => {
+      userStore.set({ sub: session.sub, name: session.name }); // T022
+      auth = 'signedIn';
+      return (async () => {
+        await loadStoresFromDb(); // render from IndexedDB first, network-independent
+        initSyncTriggers();
+        if (hasToken) void runSync();
+      })();
+    };
     try {
       await oidc.handleRedirectIfPresent();
       bootStep('redirect-handled');
@@ -451,11 +463,7 @@
       const session = await oidc.getSession();
       bootStep('auth-resolved');
       if (session) {
-        userStore.set({ sub: session.sub, name: session.name }); // T022
-        auth = 'signedIn';
-        await loadStoresFromDb(); // render from IndexedDB first, network-independent
-        initSyncTriggers();
-        if (token !== null) void runSync('startup');
+        await activateSession(session, token !== null);
       } else {
         auth = 'signedOut';
       }
@@ -466,11 +474,7 @@
       bootErr('startup', msg);
       const fallback = await oidc.getSession().catch(() => null);
       if (fallback) {
-        userStore.set({ sub: fallback.sub, name: fallback.name });
-        auth = 'signedIn';
-        await loadStoresFromDb();
-        initSyncTriggers();
-        void runSync('startup');
+        await activateSession(fallback, true);
       } else {
         auth = 'signedOut';
         signInError = `Startup error: ${msg}`;
@@ -490,8 +494,7 @@
   }
 
   function chipLabel(s: 'idle' | 'syncing' | 'offline' | 'error'): string | null {
-    if (s === 'syncing') return 'syncing…';
-    if (s === 'error') return 'syncing…'; // quiet; keeps retrying
+    if (s === 'error') return 'sync failed — retrying'; // quiet; keeps retrying
     if (s === 'offline') return 'offline — will sync';
     return null;
   }
@@ -599,17 +602,10 @@
             ontoggle={(i) => void toggleTick(i)}
             onedit={(i) => (editing = i)}
             onqty={(i, d) => void bumpQuantity(i, d)}
-            longPressDrag={DRAG_FROM_LONG_PRESS}
-            {...(DRAG_FROM_LONG_PRESS
-              ? {}
-              : {
-                  onhandledown: (e: PointerEvent) =>
-                    onHandleDown(untickedItem.id, untickedItem.list_id, e),
-                })}
           />
         {/if}
       {/each}
-      {#each tickedRows as item (item.id)}
+      {#each tickedItems as item (item.id)}
         <ItemRow
           {item}
           ontoggle={(i) => void toggleTick(i)}
@@ -638,7 +634,12 @@
   {/if}
 
   {#if tripSheetOpen}
-    <TripDoneSheet ticked={tickedItems} unticked={untickedItems} onconfirm={confirmTrip} onclose={() => (tripSheetOpen = false)} />
+    <TripDoneSheet
+      ticked={tickedItems}
+      unticked={untickedItems}
+      onconfirm={confirmTrip}
+      onclose={() => (tripSheetOpen = false)}
+    />
   {/if}
 
   {#if historyOpen}

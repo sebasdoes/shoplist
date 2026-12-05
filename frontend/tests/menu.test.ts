@@ -8,13 +8,12 @@ import { render } from 'svelte/server';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import * as db from '../src/lib/db';
 import ListMenu from '../src/components/ListMenu.svelte';
-import { configureTestApi, seedList } from './helpers';
+import { configureTestApi, seedList, runSyncNow } from './helpers';
 import {
   createList,
   listsStore,
   loadStoresFromDb,
   reorderLists,
-  runSyncNow,
   sortListsForDisplay,
   userStore,
 } from '../src/lib/stores';
@@ -72,7 +71,9 @@ describe('menu polish + reordering (feature-003)', () => {
     await loadStoresFromDb();
     userStore.set({ sub: 'u1', name: 'Ria' });
 
-    const { html } = render(ListMenu, { props: { onclose: vi.fn(), onsignout, onhistory: vi.fn() } });
+    const { html } = render(ListMenu, {
+      props: { onclose: vi.fn(), onsignout, onhistory: vi.fn() },
+    });
 
     expect(html).toContain('History');
     expect(html).toContain('Sign out');

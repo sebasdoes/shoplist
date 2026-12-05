@@ -161,13 +161,19 @@ describe('db (T010)', () => {
       };
       req.onsuccess = () => {
         const v1 = req.result;
-        const tx = v1.transaction('outbox', 'readwrite');
+        const tx = v1.transaction(['outbox', 'state'], 'readwrite');
         tx.objectStore('outbox').add({
           op: 'upsert_item',
           item: { id: 'queued-a', name: 'melk', list_id: 'legacy-list' },
           fields: ['name'],
           ts: new Date().toISOString(),
         });
+        // A7 — state rows a v1 device could be carrying: watermark, an
+        // in-flight session, queued history X-deletes, a list pointer.
+        tx.objectStore('state').put(777, 'watermark');
+        tx.objectStore('state').put({ access_token: 'tok', sub: 'u1' }, 'session');
+        tx.objectStore('state').put(['h-del-1'], 'pending_history_deletes');
+        tx.objectStore('state').put('legacy-list', 'active_list');
         tx.oncomplete = () => {
           v1.close();
           resolve();
@@ -199,8 +205,14 @@ describe('db (T010)', () => {
     });
     expect(await db.getAllLists()).toHaveLength(1);
 
-    // 3. the watermark reset happened (state cleared → full resync next pull)
+    // 3. A7 — the watermark is gone (full watermark-0 resync next pull)…
     expect(await db.getState('watermark')).toBeNull();
+    expect(await db.getState('upstream_watermark')).toBeNull();
+    expect(await db.getState('active_list')).toBeNull();
+    // …but 'session' and 'pending_history_deletes' SURVIVED the upgrade
+    const session = await db.getState<{ sub: string }>('session');
+    expect(session?.sub).toBe('u1');
+    expect(await db.getState<string[]>('pending_history_deletes')).toEqual(['h-del-1']);
 
     // 4. the outbox keeps accepting new entries after the upgrade
     const e2 = await db.enqueueOutbox({

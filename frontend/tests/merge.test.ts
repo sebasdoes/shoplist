@@ -1,10 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import * as db from '../src/lib/db';
-import { saveItemEdit, runSyncNow, loadStoresFromDb } from '../src/lib/stores';
+import { saveItemEdit, loadStoresFromDb } from '../src/lib/stores';
 import { get } from 'svelte/store';
 import { activeItems } from '../src/lib/stores';
 import { pullChanges } from '../src/lib/sync';
-import { routeFetch, seedItem, apiItemOf, configureTestApi } from './helpers';
+import { routeFetch, seedItem, apiItemOf, configureTestApi, runSyncNow } from './helpers';
 import type { ApiItem } from '../src/lib/api';
 
 // T031 — per-field edit merge (US3-2): User A's quantity edit (offline)

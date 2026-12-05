@@ -13,6 +13,8 @@
     sortListsForDisplay,
     userStore,
   } from '../lib/stores';
+  import { onDestroy } from 'svelte';
+  import { useUndoToast } from '../lib/undo-toast';
 
   // feature-003 (T007): the drawer owns the account section (name + Sign out).
   // feature-005: history access lives here too (main screen footer keeps only Trip done).
@@ -24,7 +26,12 @@
 
   let newName = $state('');
   let error = $state<string | null>(null);
-  let snackbarListId = $state<string | null>(null);
+
+  // G11 — shared undo snackbar; destroyed with the drawer so the timer and
+  // store state never outlive the component.
+  const toast = useUndoToast();
+  const toastMessage = toast.message;
+  onDestroy(() => toast.destroy());
 
   // feature-003: rows RENDER in (sort_order asc, created_at asc) order.
   const liveLists = $derived(sortListsForDisplay($listsStore).filter((l) => !l.tombstone));
@@ -54,20 +61,11 @@
       await deleteList(id);
       // optimistic-undo snackbar: only once the local delete actually applied;
       // a refusal above leaves the list rendered and shows the error instead.
-      snackbarListId = id;
-      setTimeout(() => {
-        if (snackbarListId === id) snackbarListId = null;
-      }, 5300);
+      toast.show('List deleted', () => void undoDeleteList(id));
     } catch (e) {
       // FR-019: the LAST list cannot be deleted — show the reason
       error = e instanceof Error ? e.message : String(e);
     }
-  }
-
-  function undo() {
-    if (!snackbarListId) return;
-    void undoDeleteList(snackbarListId);
-    snackbarListId = null;
   }
 
   // feature-003 (T006/T007): up/down tap → rebuild the FULL ordered id array,
@@ -147,10 +145,10 @@
   </form>
   {#if error}<p class="error" role="alert">{error}</p>{/if}
 
-  {#if snackbarListId}
+  {#if $toastMessage}
     <div class="snackbar" role="status">
-      List deleted
-      <button onclick={undo}>Undo</button>
+      {$toastMessage.text}
+      <button onclick={() => toast.undo()}>Undo</button>
     </div>
   {/if}
 </nav>
@@ -260,6 +258,25 @@
     color: var(--danger);
     font-size: 0.85rem;
     margin: 0.5rem 0 0 0;
+  }
+  /* shared undo snackbar (useUndoToast) */
+  .snackbar {
+    margin-top: 0.75rem;
+    display: flex;
+    align-items: center;
+    gap: 1rem;
+    background: var(--surface-2);
+    color: var(--ink);
+    border-radius: 999px;
+    padding: 0.5rem 1rem;
+    font-size: 0.85rem;
+  }
+  .snackbar button {
+    background: none;
+    border: none;
+    color: var(--brand);
+    font-weight: 600;
+    padding: 0;
   }
   .empty-hint {
     color: var(--muted);

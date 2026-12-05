@@ -1,7 +1,7 @@
 // Quantity stepper logic: +/− bumps the first integer inside the free-text
 // quantity, keeps surrounding text, clamps at 1. Non-numeric stays put.
 import { describe, expect, it } from 'vitest';
-import { bumpQuantityText } from '../src/lib/quantity';
+import { bumpQuantityText } from '../src/lib/validate';
 
 describe('bumpQuantityText', () => {
   it('bumps plain numbers', () => {

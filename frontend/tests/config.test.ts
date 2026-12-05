@@ -3,12 +3,14 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { config, loadRuntimeConfig } from '../src/lib/config';
 
-function stubConfigEndpoint(issuer: string | undefined, audience: string | undefined, status = 200) {
+function stubConfigEndpoint(
+  issuer: string | undefined,
+  audience: string | undefined,
+  status = 200,
+) {
   vi.stubGlobal(
     'fetch',
-    vi.fn(async () =>
-      new Response(JSON.stringify({ issuer, audience }), { status }),
-    ),
+    vi.fn(async () => new Response(JSON.stringify({ issuer, audience }), { status })),
   );
 }
 
@@ -27,7 +29,12 @@ describe('loadRuntimeConfig (deploy-time OIDC values)', () => {
   });
 
   it('keeps build defaults when the endpoint is unreachable (offline)', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('offline'); }));
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        throw new Error('offline');
+      }),
+    );
     await loadRuntimeConfig();
     expect(config.oidcIssuer).toBe('https://sso.example.com');
   });

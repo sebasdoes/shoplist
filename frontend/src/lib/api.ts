@@ -1,7 +1,10 @@
 // T011 — typed fetch wrapper per contracts/api.md.
 // Adds Authorization, throws typed errors, and on 401 invokes the re-auth hook
-// (silent refresh, then a single retry) before failing.
+// (silent refresh, then a single retry) before failing. bootstrapServices (the
+// former bootstrap.ts module) is folded in here — api.ts is its only caller.
 import { config } from './config';
+import type { WireItemMutation, WireTrip, WireCreateList } from './wire-types';
+import * as oidc from './oidc';
 
 export interface ApiItem {
   id: string;
@@ -24,7 +27,6 @@ export interface AppliedEntry {
   id: string;
   rev: number;
   updated_at: string;
-  merged_into: string | null;
   /** feature-004: the reorder echo carries the server-assigned index. */
   sort_order?: number;
 }
@@ -40,32 +42,14 @@ export interface PushTripResponse {
   readded: { id: string; name: string }[];
 }
 
-export interface PushItemMutation {
-  id: string;
-  /** Owning list — required by the v2 contract on every upsert_item. */
-  list_id: string;
-  name?: string;
-  quantity?: string | null;
-  note?: string | null;
-  staple?: boolean;
-  tombstone?: boolean;
-}
+/** Shared with db.ts (outbox) via wire-types.ts. */
+export type PushItemMutation = WireItemMutation;
 
 export interface PushMutation {
-  op:
-    | 'upsert_item'
-    | 'trip'
-    | 'create_list'
-    | 'delete_list'
-    | 'reorder_lists'
-    | 'reorder_items';
+  op: 'upsert_item' | 'trip' | 'create_list' | 'delete_list' | 'reorder_lists' | 'reorder_items';
   item?: PushItemMutation;
-  trip?: {
-    id: string;
-    list_id: string;
-    decisions: { item_id: string; outcome: 'bought' | 'kept' | 'not_bought' }[];
-  };
-  list?: { id: string; name: string };
+  trip?: WireTrip;
+  list?: WireCreateList;
   list_id?: string;
   /** reorder_lists / reorder_items: the new sequence as a flat id array. */
   order?: string[];
@@ -104,7 +88,6 @@ export interface PushResponse {
 
 export interface PullRequest {
   watermark: number;
-  include_history: boolean;
 }
 
 export interface ApiHistoryEntry {
@@ -199,3 +182,17 @@ export const apiGetHistory = (): Promise<ApiHistoryEntry[]> =>
 
 export const apiDeleteHistory = (id: string): Promise<void> =>
   apiRequest<void>(`/history/${encodeURIComponent(id)}`, { method: 'DELETE' });
+
+// ---- bootstrap (former bootstrap.ts, folded in — api.ts is its only caller) ----
+
+/** Wires api.ts auth providers to oidc.ts without a module cycle, and lets
+ * tests inject canned providers (the server is not running locally). */
+export function bootstrapServices(overrides?: {
+  authHeaderProvider?: () => Promise<string | null>;
+  onUnauthorized?: () => Promise<boolean>;
+}): void {
+  configureApi({
+    authHeaderProvider: overrides?.authHeaderProvider ?? (async () => oidc.ensureFreshToken()),
+    onUnauthorized: overrides?.onUnauthorized ?? (async () => oidc.reAuthenticate()),
+  });
+}

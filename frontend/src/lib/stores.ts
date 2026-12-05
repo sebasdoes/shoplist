@@ -1,21 +1,22 @@
 // T021/T022/T026–T028/T030–T031/T034 — Svelte stores fed from IndexedDB.
 // Constitution I/II: every mutation persists to IndexedDB BEFORE any network
 // interaction; the UI reads only from what is in IndexedDB.
-import { writable, derived, get } from 'svelte/store';
+import { writable, derived, get, type Writable } from 'svelte/store';
 import * as db from './db';
 import type { HistoryEntry, Item, List, OutboxItemMutation, TripDecision } from './db';
-import { nameKey, validateItem, uuid } from './validate';
-import { bumpQuantityText } from './quantity';
+import { nameKey, validateItem, uuid, bumpQuantityText } from './validate';
 import {
   requestBackgroundSync,
-  runSync,
   schedulePostMutationSync,
   onSyncComplete,
   onSyncStatus,
+  requestHistoryReconcile,
   type SyncStatusValue,
 } from './sync';
 import type { Suggestion } from './rank';
 import { activeListId, setActiveList, reconcileActiveList } from './active-list';
+import { isDragActive } from './drag-active';
+import { UNDO_MS } from './timings';
 import {
   flushHistoryDeletes,
   getPendingDeletes,
@@ -46,16 +47,21 @@ export const activeList = derived(
  * feature-004: the unticked queue orders by sort_order (schema v4, lower
  * renders first) with the legacy newest-first order as tie-break; ticked
  * rows keep the newest-first order (their sort_order is unused while ticked). */
+
+/** Shared queue comparators — ONE definition used by the activeItems derived
+ * store AND by untickedQueueOrder (reorderItems), so row order and drag
+ * mathematics can never drift apart. */
+const fresher = (a: Item, b: Item) =>
+  (b.local_created_at || '').localeCompare(a.local_created_at || '');
+const byQueueOrder = (a: Item, b: Item) =>
+  (a.sort_order ?? 0) - (b.sort_order ?? 0) || fresher(a, b) || a.id.localeCompare(b.id);
+
 export const activeItems = derived([itemsStore, activeListId], ([items, listId]) => {
   const live = items.filter(
     (i) => i.status === 'active' && !i.tombstone && (i.list_id ?? db.DEFAULT_LIST_ID) === listId,
   );
-  const fresh = (a: Item, b: Item) =>
-    (b.local_created_at || '').localeCompare(a.local_created_at || '');
-  const byQueueOrder = (a: Item, b: Item) =>
-    (a.sort_order ?? 0) - (b.sort_order ?? 0) || fresh(a, b) || a.id.localeCompare(b.id);
   const unticked = live.filter((i) => !i.ticked).sort(byQueueOrder);
-  const ticked = live.filter((i) => i.ticked).sort(fresh);
+  const ticked = live.filter((i) => i.ticked).sort(fresher);
   return [...unticked, ...ticked];
 });
 
@@ -77,7 +83,7 @@ export function sortListsForDisplay(lists: List[]): List[] {
 }
 
 /** X-deleted entries stay hidden until the server confirms (or undo — T033). */
-const pendingDeletes = writable<Set<string>>(new Set());
+export const pendingDeletes = writable<Set<string>>(new Set());
 
 export const historyVisible = derived([historySorted, pendingDeletes], ([rows, pending]) =>
   rows.filter((r) => !pending.has(r.id)),
@@ -85,28 +91,52 @@ export const historyVisible = derived([historySorted, pendingDeletes], ([rows, p
 
 // ---- loading (render path is IndexedDB only) ----
 
+/** Identity-diff write: skip the store.set when the fresh array is JSON-equal
+ * (A2 churn fix — an unchanged sync round must not re-render the list). */
+function setIfChanged<T>(store: Writable<T>, next: T): void {
+  if (JSON.stringify(get(store)) !== JSON.stringify(next)) {
+    store.set(next);
+  }
+}
+
 export async function loadStoresFromDb(): Promise<void> {
-  itemsStore.set(await db.getAllItems());
-  historyStore.set(await db.getAllHistory());
-  listsStore.set(await db.getAllLists());
+  setIfChanged(itemsStore, await db.getAllItems());
+  setIfChanged(historyStore, await db.getAllHistory());
+  setIfChanged(listsStore, await db.getAllLists());
   await reconcileActiveList(); // FR-020 fallback resolution
+}
+
+/** Sync-complete reload (A2): items + lists every round; HISTORY only when
+ * that round actually ran the full history reconcile (the gate lives in
+ * sync.ts). Deferred entirely while a drag is on screen (A6) — reloading
+ * mid-drag would visibly reorder the rows under the user's finger. */
+let pendingReload: null | { reconciledHistory: boolean } = null;
+
+async function reloadAfterSync(reconciledHistory: boolean): Promise<void> {
+  if (isDragActive()) {
+    pendingReload = {
+      reconciledHistory: reconciledHistory || pendingReload?.reconciledHistory === true,
+    };
+    return;
+  }
+  pendingReload = null;
+  setIfChanged(itemsStore, await db.getAllItems());
+  setIfChanged(listsStore, await db.getAllLists());
+  if (reconciledHistory) setIfChanged(historyStore, await db.getAllHistory());
+  await reconcileActiveList();
+}
+
+/** Called at drag end (App.svelte): run the reload a completed sync deferred. */
+export async function flushPendingStoreReload(): Promise<void> {
+  if (!pendingReload) return;
+  await reloadAfterSync(pendingReload.reconciledHistory);
 }
 
 /** Keep stores in step after each silent sync completes. */
 export function wireStoresToSync(): void {
-  onSyncComplete(() => {
-    void loadStoresFromDb();
+  onSyncComplete((reconciledHistory) => {
+    void reloadAfterSync(reconciledHistory);
   });
-}
-
-export function resetStoresForTests(): void {
-  itemsStore.set([]);
-  historyStore.set([]);
-  listsStore.set([]);
-  activeListId.set(db.DEFAULT_LIST_ID);
-  syncStatus.set('idle');
-  userStore.set(null);
-  pendingDeletes.set(new Set());
 }
 
 // ---- item helpers ----
@@ -124,13 +154,13 @@ function itemToPush(item: Item): OutboxItemMutation {
 }
 
 async function reloadItems(): Promise<void> {
-  itemsStore.set(await db.getAllItems());
+  setIfChanged(itemsStore, await db.getAllItems());
 }
 
 /** feature-004 — top-insert rank for a NEW active row of a list: one below
  * the lowest active sort_order of that list (server applies the same rule, so
  * the client optimistic order matches the post-sync truth). */
-export async function nextTopSortOrder(listId: string): Promise<number> {
+async function nextTopSortOrder(listId: string): Promise<number> {
   const actives = (await db.getAllItems()).filter(
     (i) => !i.tombstone && i.status === 'active' && (i.list_id ?? db.DEFAULT_LIST_ID) === listId,
   );
@@ -140,11 +170,11 @@ export async function nextTopSortOrder(listId: string): Promise<number> {
 }
 
 async function reloadHistory(): Promise<void> {
-  historyStore.set(await db.getAllHistory());
+  setIfChanged(historyStore, await db.getAllHistory());
 }
 
 async function reloadLists(): Promise<void> {
-  listsStore.set(await db.getAllLists());
+  setIfChanged(listsStore, await db.getAllLists());
 }
 
 // ---- US1: add / delete ----
@@ -266,7 +296,6 @@ interface RemovedListSnapshot {
 
 const listUndoTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const removedLists = new Map<string, RemovedListSnapshot>();
-const LIST_UNDO_MS = 5000;
 
 /** Per-list delete (single tap + 5 s undo). Tombstones the list AND all of
  * its items locally right away (FR-018); the delete_list outbox mutation is
@@ -295,7 +324,7 @@ export async function deleteList(id: string): Promise<void> {
   const timer = setTimeout(() => {
     listUndoTimers.delete(id);
     void commitListDelete(id);
-  }, LIST_UNDO_MS);
+  }, UNDO_MS);
   listUndoTimers.set(id, timer);
 }
 
@@ -367,14 +396,7 @@ export async function reorderLists(orderedIds: string[]): Promise<void> {
 
 /** Canonical unticked queue order (mirrors the activeItems derived sort). */
 function untickedQueueOrder(live: Item[]): Item[] {
-  const fresh = (a: Item, b: Item) =>
-    (b.local_created_at || '').localeCompare(a.local_created_at || '');
-  return live
-    .filter((i) => !i.ticked)
-    .sort(
-      (a, b) =>
-        (a.sort_order ?? 0) - (b.sort_order ?? 0) || fresh(a, b) || a.id.localeCompare(b.id),
-    );
+  return live.filter((i) => !i.ticked).sort(byQueueOrder);
 }
 
 /** Optimistic drag-end commit (called once per drop, after the live preview):
@@ -404,7 +426,12 @@ export async function reorderItems(listId: string, orderedIds: string[]): Promis
   const rows = queue.map((i) => ({ ...i, sort_order: rank.get(i.id) as number }));
   // 1. persist BEFORE any network (constitution I), 2. queue ONE op.
   await db.putItems(rows);
-  await db.enqueueOutbox({ op: 'reorder_items', list_id: listId, order, ts: new Date().toISOString() });
+  await db.enqueueOutbox({
+    op: 'reorder_items',
+    list_id: listId,
+    order,
+    ts: new Date().toISOString(),
+  });
   await reloadItems();
   void requestBackgroundSync();
   schedulePostMutationSync();
@@ -450,6 +477,9 @@ export async function completeTrip(decisions: TripDecision[]): Promise<string> {
   await reloadItems();
   void requestBackgroundSync();
   schedulePostMutationSync();
+  // A2 — OUR trip just changed history server-side: reconcile on the very
+  // next sync instead of waiting for the 10-minute gate.
+  requestHistoryReconcile();
   return tripId;
 }
 
@@ -531,7 +561,6 @@ export function reAddFromHistory(suggestion: Suggestion, opts: { createdBy?: str
 
 const undoTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const lastRemoved = new Map<string, HistoryEntry>();
-const UNDO_MS = 5000;
 
 async function refreshPendingDeletes(): Promise<void> {
   const fromDb = await getPendingDeletes();
@@ -582,41 +611,14 @@ export async function undoHistoryDelete(id: string): Promise<void> {
   await Promise.all([reloadHistory(), refreshPendingDeletes()]);
 }
 
-/** Test hook: resolve all pending undo windows immediately. */
-export async function flushUndoTimersForTests(): Promise<void> {
-  for (const [, t] of undoTimers) clearTimeout(t);
-  undoTimers.clear();
-  pendingDeletes.set(new Set());
-  lastRemoved.clear();
-  // list undo windows: queue their delete_list mutations now
-  for (const id of [...listUndoTimers.keys()]) {
-    clearTimeout(listUndoTimers.get(id));
-    listUndoTimers.delete(id);
-    if (removedLists.has(id)) removedLists.delete(id);
-    await db.enqueueOutbox({ op: 'delete_list', list_id: id, ts: new Date().toISOString() });
-  }
-  // only for lists that still exist as tombstoned (deletes that were flushed
-  // above); an undone list must NOT be deleted
-  const tombstoned = new Set((await db.getAllLists()).filter((l) => l.tombstone).map((l) => l.id));
-  const outbox = await db.getOutbox();
-  const stale = outbox
-    .filter((e) => e.op === 'delete_list' && !tombstoned.has(e.list_id))
-    .map((e) => e.seq);
-  await db.deleteOutboxSeqs(stale);
-  try {
-    await flushHistoryDeletes();
-  } catch {
-    /* quiet */
-  }
-}
+// ---- test-visible internals ----
+// G2: the *-ForTests hooks moved out of prod modules into tests/helpers.ts.
+// These exports expose exactly the module-private undo state those hooks
+// reset — and nothing else.
+export { undoTimers, lastRemoved, listUndoTimers, removedLists };
 
 // ---- sync wiring ----
 
 // Module-level: the syncStatus store reflects sync.ts status without needing
 // a mounted component (tests assert against it directly).
 onSyncStatus((s) => syncStatus.set(s));
-
-export async function runSyncNow(reason = 'manual'): Promise<SyncStatusValue> {
-  await runSync(reason);
-  return get(syncStatus);
-}

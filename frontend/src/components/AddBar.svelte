@@ -14,7 +14,9 @@
   // 'Big American Texas'; tapping fills the add with the remembered name and
   // quantity. Already-active names are excluded (use the row or Quick add).
   const activeNameKeys = $derived(new Set($activeItems.map((i) => i.name_key)));
-  const matches = $derived(searchHistory($historySorted, name, Date.now(), activeNameKeys).slice(0, 6));
+  const matches = $derived(
+    searchHistory($historySorted, name, Date.now(), activeNameKeys).slice(0, 6),
+  );
   const showMatches = $derived(name.trim().length > 0 && matches.length > 0);
 
   function submit(e: SubmitEvent) {

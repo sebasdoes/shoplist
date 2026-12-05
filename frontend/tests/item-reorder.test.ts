@@ -16,15 +16,18 @@ import {
   addItem,
   loadStoresFromDb,
   reorderItems,
-  runSyncNow,
   setActiveList,
 } from '../src/lib/stores';
 import {
   pickRow,
   scrollVelocity,
- moveItemToIndex, sequenceChanged, slotIndexAt, type RowRect } from '../src/lib/drag';
-import { configureTestApi, seedItem, seedList } from './helpers';
-import { clearPostMutationTimerForTests } from '../src/lib/sync';
+  moveItemToIndex,
+  sequenceChanged,
+  slotIndexAt,
+  type RowRect,
+} from '../src/lib/drag';
+import { configureTestApi, seedItem, seedList, runSyncNow } from './helpers';
+import { clearPostMutationTimerForTests } from './helpers';
 
 beforeEach(configureTestApi);
 
@@ -84,7 +87,11 @@ describe('item reordering (feature-004)', () => {
 
     const entries = (await db.getOutbox()).filter((e) => e.op === 'reorder_items');
     expect(entries).toHaveLength(1); // ONE op per drag, not per preview step
-    expect(entries[0]).toMatchObject({ op: 'reorder_items', list_id: LIST, order: ['a', 'b', 'c'] });
+    expect(entries[0]).toMatchObject({
+      op: 'reorder_items',
+      list_id: LIST,
+      order: ['a', 'b', 'c'],
+    });
   });
 
   it('reorderItems completes the active unticked set even when passed a subset', async () => {
@@ -220,35 +227,32 @@ describe('item reordering (feature-004)', () => {
 
     const order = ['a', 'b', 'c'];
     let pushBody: unknown;
-    vi.stubGlobal(
-      'fetch',
-      (async (input: RequestInfo | URL, _init?: RequestInit) => {
-        const url = String(input);
-        const body = JSON.parse(String(init?.body ?? '{}'));
-        if (url.endsWith('/sync/push')) {
-          pushBody = body;
-          return new Response(
-            JSON.stringify({
-              applied: {
-                items: order.map((id, i) => ({
-                  id,
-                  rev: 50 + i,
-                  updated_at: '2026-11-21T00:00:00Z',
-                  merged_into: null,
-                  sort_order: i,
-                })),
-                lists: [],
-              },
-            }),
-          );
-        }
-        if (url.endsWith('/sync/pull')) {
-          return new Response(JSON.stringify({ watermark: 51, items: [], history: [] }));
-        }
-        if (url.endsWith('/history')) return new Response(JSON.stringify([]));
-        throw new TypeError(`unexpected fetch ${url}`);
-      }) as typeof fetch,
-    );
+    vi.stubGlobal('fetch', (async (input: RequestInfo | URL, _init?: RequestInit) => {
+      const url = String(input);
+      const body = JSON.parse(String(_init?.body ?? '{}'));
+      if (url.endsWith('/sync/push')) {
+        pushBody = body;
+        return new Response(
+          JSON.stringify({
+            applied: {
+              items: order.map((id, i) => ({
+                id,
+                rev: 50 + i,
+                updated_at: '2026-11-21T00:00:00Z',
+                merged_into: null,
+                sort_order: i,
+              })),
+              lists: [],
+            },
+          }),
+        );
+      }
+      if (url.endsWith('/sync/pull')) {
+        return new Response(JSON.stringify({ watermark: 51, items: [], history: [] }));
+      }
+      if (url.endsWith('/history')) return new Response(JSON.stringify([]));
+      throw new TypeError(`unexpected fetch ${url}`);
+    }) as typeof fetch);
 
     expect(await runSyncNow('test')).toBe('idle');
 
@@ -274,53 +278,50 @@ describe('item reordering (feature-004)', () => {
     await db.putList(seedList({ id: LIST }));
     await db.setState('active_list', LIST);
     await setActiveList(LIST);
-    vi.stubGlobal(
-      'fetch',
-      (async (input: RequestInfo | URL, _init?: RequestInit) => {
-        const url = String(input);
-        if (url.endsWith('/sync/pull')) {
-          return new Response(
-            JSON.stringify({
-              watermark: 7,
-              items: [
-                {
-                  id: 'i-1',
-                  name: 'koffie',
-                  quantity: null,
-                  note: null,
-                  status: 'active',
-                  staple: false,
-                  tombstone: false,
-                  created_by: 'user-a',
-                  rev: 5,
-                  list_id: LIST,
-                  sort_order: 1,
-                },
-                {
-                  id: 'i-2',
-                  name: 'brood',
-                  quantity: null,
-                  note: null,
-                  status: 'active',
-                  staple: false,
-                  tombstone: false,
-                  created_by: 'user-a',
-                  rev: 6,
-                  list_id: LIST,
-                  sort_order: 0,
-                },
-              ],
-              history: [],
-            }),
-          );
-        }
-        if (url.endsWith('/sync/push')) {
-          return new Response(JSON.stringify({ applied: { items: [], lists: [] } }));
-        }
-        if (url.endsWith('/history')) return new Response(JSON.stringify([]));
-        throw new TypeError(`unexpected fetch ${url}`);
-      }) as typeof fetch,
-    );
+    vi.stubGlobal('fetch', (async (input: RequestInfo | URL, _init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/sync/pull')) {
+        return new Response(
+          JSON.stringify({
+            watermark: 7,
+            items: [
+              {
+                id: 'i-1',
+                name: 'koffie',
+                quantity: null,
+                note: null,
+                status: 'active',
+                staple: false,
+                tombstone: false,
+                created_by: 'user-a',
+                rev: 5,
+                list_id: LIST,
+                sort_order: 1,
+              },
+              {
+                id: 'i-2',
+                name: 'brood',
+                quantity: null,
+                note: null,
+                status: 'active',
+                staple: false,
+                tombstone: false,
+                created_by: 'user-a',
+                rev: 6,
+                list_id: LIST,
+                sort_order: 0,
+              },
+            ],
+            history: [],
+          }),
+        );
+      }
+      if (url.endsWith('/sync/push')) {
+        return new Response(JSON.stringify({ applied: { items: [], lists: [] } }));
+      }
+      if (url.endsWith('/history')) return new Response(JSON.stringify([]));
+      throw new TypeError(`unexpected fetch ${url}`);
+    }) as typeof fetch);
 
     expect(await runSyncNow('test')).toBe('idle');
     expect((await db.getItem('i-2'))?.sort_order).toBe(0);
@@ -359,28 +360,21 @@ describe('drag math (src/lib/drag.ts)', () => {
   });
 });
 
-// SSR render check (node env, matching menu.test.ts): the grip handle exists
-// on unticked rows only, and sits LEFT of the tick checkbox.
-describe('ItemRow drag handle (SSR)', () => {
-  it('renders the drag handle LEFT of the checkbox for unticked rows only', () => {
+// SSR render check (node env, matching menu.test.ts): the grip-handle drag
+// mode was deleted (G1) — drag starts ONLY from the list-level long-press.
+describe('ItemRow row (SSR)', () => {
+  it('renders no grip handle and keeps tap-to-edit on the row body', () => {
     const item = seedItem({ id: 'i-1', name: 'koffie' });
     const { html } = render(ItemRow, {
-      props: { item, ontoggle: vi.fn(), onedit: vi.fn(), onqty: vi.fn(), onhandledown: vi.fn() },
-    });
-    expect(html).toContain('drag-handle');
-    expect(html.indexOf('drag-handle')).toBeLessThan(html.indexOf('type="checkbox"'));
-  });
-
-  it('ticked rows get no drag handle', () => {
-    const item = seedItem({ id: 'i-2', name: 'brood', ticked: true });
-    const { html } = render(ItemRow, {
-      props: { item, ontoggle: vi.fn(), onedit: vi.fn(), onqty: vi.fn(), onhandledown: vi.fn() },
+      props: { item, ontoggle: vi.fn(), onedit: vi.fn(), onqty: vi.fn() },
     });
     expect(html).not.toContain('drag-handle');
+    expect(html).not.toContain('longpress-drag');
+    expect(html).toContain('type="checkbox"');
   });
 
-  it('rows without an onhandledown callback render no handle', () => {
-    const item = seedItem({ id: 'i-3', name: 'thee' });
+  it('ticked rows render their ticked styling with no drag affordance', () => {
+    const item = seedItem({ id: 'i-2', name: 'brood', ticked: true });
     const { html } = render(ItemRow, {
       props: { item, ontoggle: vi.fn(), onedit: vi.fn(), onqty: vi.fn() },
     });
@@ -410,37 +404,8 @@ describe('drag edge auto-scroll velocity', () => {
   });
 });
 
-describe('long-press drag mode (feature-007)', () => {
-  it('renders NO grip handle when onlongpressstart is passed (grip ↔ long-press is mutually exclusive)', () => {
-    const item = seedItem({ id: 'i-4', name: 'koffie' });
-    const { html } = render(ItemRow, {
-      props: {
-        item,
-        ontoggle: vi.fn(),
-        onedit: vi.fn(),
-        onqty: vi.fn(),
-        longPressDrag: true,
-      },
-    });
-    expect(html).not.toContain('drag-handle');
-    expect(html).toContain('longpress-drag');
-  });
-
-  it('ticked rows never offer long-press drag styling', () => {
-    const item = seedItem({ id: 'i-5', name: 'thee', ticked: true });
-    const { html } = render(ItemRow, {
-      props: {
-        item,
-        ontoggle: vi.fn(),
-        onedit: vi.fn(),
-        onqty: vi.fn(),
-        longPressDrag: true,
-      },
-    });
-    // ticked rows are not part of the undropped queue — no drag affordance
-    expect(html).not.toContain('drag-handle');
-  });
-});
+// G1 — the grip-handle drag mode was deleted entirely: no longPressDrag prop,
+// no drag handle, no row-level long-press edit. Covered by the SSR checks above.
 
 describe('gap-tolerant row pickup (feature-008)', () => {
   const rows = [

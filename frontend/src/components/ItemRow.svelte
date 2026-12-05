@@ -6,62 +6,25 @@
     ontoggle,
     onedit,
     onqty,
-    onhandledown,
-    longPressDrag = false,
     dragging = false,
   }: {
     item: Item;
     ontoggle: (item: Item) => void;
     onedit: (item: Item) => void;
     onqty: (item: Item, delta: number) => void;
-    /** feature-004 — pointerdown on the drag handle (unticked rows only).
-     * Drag starts ONLY from the handle; long-press edit stays on the row body
-     * and the tick checkbox is untouched. */
-    onhandledown?: (event: PointerEvent) => void;
-    /** feature-007/008 — the LIST owns the long-press→drag; this row only
-     *  needs to know: no own edit long-press, no text selection, no Android
-     *  context menu. Grip mode (onhandledown) keeps the old edit long-press. */
-    longPressDrag?: boolean;
+    /** feature-007/008 — the LIST owns the long-press→drag gesture (grip
+     *  handle mode deleted); this row only handles tap-to-edit + tick + qty. */
     dragging?: boolean;
   } = $props();
-
-  let pressTimer: ReturnType<typeof setTimeout> | undefined;
-
-  // T030: long-press opens the edit sheet — in grip mode only. In
-  // long-press-drag mode (feature-007/008) the LIST owns the gesture.
-  function pressStart() {
-    if (longPressDrag) return;
-    pressTimer = setTimeout(() => onedit(item), 500);
-  }
-
-  function pressEnd() {
-    if (pressTimer) {
-      clearTimeout(pressTimer);
-      pressTimer = undefined;
-    }
-  }
 </script>
 
 <li
   class="item-row"
   class:ticked={item.ticked}
-  class:dragging={dragging}
-  class:longpress-drag={longPressDrag}
+  class:dragging
   data-id={item.id}
   data-unticked={!item.ticked}
 >
-  {#if !item.ticked && onhandledown}
-    <!-- feature-004: the only drag entry point. grip: ⠿ -->
-    <button
-      type="button"
-      class="drag-handle"
-      aria-label={`Reorder ${item.name}`}
-      data-drag-handle
-      onpointerdown={onhandledown}
-    >
-      <span aria-hidden="true">⠿</span>
-    </button>
-  {/if}
   <input
     type="checkbox"
     class="tick"
@@ -69,17 +32,7 @@
     aria-label={item.ticked ? `Untick ${item.name}` : `Tick ${item.name}`}
     onchange={() => ontoggle(item)}
   />
-  <button
-    class="item-main"
-    class:longpress-drag={longPressDrag}
-    onclick={() => onedit(item)}
-    onpointerdown={pressStart}
-    onpointerup={pressEnd}
-    onpointerleave={pressEnd}
-    oncontextmenu={(e) => {
-      if (longPressDrag) e.preventDefault(); // Android long-press menu
-    }}
-  >
+  <button class="item-main" onclick={() => onedit(item)} oncontextmenu={(e) => e.preventDefault()}>
     <span class="name">
       {item.name}
       {#if item.staple}<span class="staple" title="Staple">★</span>{/if}
@@ -92,15 +45,17 @@
       class="step"
       aria-label={`Remove one ${item.name}`}
       disabled={!/^-?\d+/.test(item.quantity ?? '')}
-      onclick={() => onqty(item, -1)}
-    >−</button>
-    <span class="qty" role="spinbutton" aria-label={`Amount of ${item.name}`}>{item.quantity ?? '1'}</span>
+      onclick={() => onqty(item, -1)}>−</button
+    >
+    <span class="qty" role="spinbutton" aria-label={`Amount of ${item.name}`}
+      >{item.quantity ?? '1'}</span
+    >
     <button
       type="button"
       class="step"
       aria-label={`Add one ${item.name}`}
-      onclick={() => onqty(item, 1)}
-    >+</button>
+      onclick={() => onqty(item, 1)}>+</button
+    >
   </div>
 </li>
 
@@ -121,36 +76,16 @@
       box-shadow 180ms ease,
       opacity 140ms ease,
       border-color 180ms ease;
-  }
-  /* feature-004 — the drag handle lives LEFT of the checkbox. */
-  .drag-handle {
-    appearance: none;
-    -webkit-appearance: none;
-    width: 1.4rem;
-    height: 2rem;
-    flex-shrink: 0;
-    margin: 0;
-    padding: 0;
-    border: none;
-    background: none;
-    color: var(--muted);
-    font-size: 1rem;
-    line-height: 1;
-    cursor: grab;
-    /* pointer capture handles both touch and mouse; never let a touch drag
-       scroll the page, and never summon iOS text selection / context menus */
-    touch-action: none;
+    /* a pending or active list-level long-press drag must not scroll/select
+       the row body (grip-handle mode is gone; the gesture lives on the list) */
     user-select: none;
     -webkit-user-select: none;
     -webkit-touch-callout: none;
   }
-  .drag-handle:active {
-    cursor: grabbing;
-  }
   /* feature-009: while dragging, the picked row's slot in the list renders as
      a BLANK half-height hole — the lifted row is a fixed-position ghost clone
      that follows the finger. Rows part around the hole, which slides like
-     every other row. */
+     every other row. (Height shared with HOLE_HEIGHT_PX in lib/timings.ts) */
   .item-row.dragging {
     height: 30px;
     min-height: 30px;
@@ -183,7 +118,7 @@
       border-color 0.15s ease;
   }
   .tick::before {
-    content: "";
+    content: '';
     width: 0.95rem;
     height: 0.95rem;
     transform: scale(0);
@@ -197,13 +132,6 @@
     transform: scale(1);
     background: var(--brand-ink);
     clip-path: polygon(14% 44%, 0 65%, 50% 100%, 100% 16%, 80% 3%, 46% 63%);
-  }
-  .item-row.longpress-drag,
-  .item-main.longpress-drag {
-    /* never let a drag-pending touch scroll the page or select text */
-    user-select: none;
-    -webkit-user-select: none;
-    -webkit-touch-callout: none;
   }
   .item-main {
     flex: 1;

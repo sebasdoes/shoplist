@@ -12,11 +12,10 @@ import {
   activeItems,
   deleteHistoryEntry,
   undoHistoryDelete,
-  flushUndoTimersForTests,
   historyVisible,
 } from '../src/lib/stores';
-import { runSyncNow } from '../src/lib/stores';
-import { routeFetch, configureTestApi } from './helpers';
+import { runSyncNow } from './helpers';
+import { routeFetch, configureTestApi, flushUndoTimersForTests } from './helpers';
 
 beforeEach(configureTestApi);
 

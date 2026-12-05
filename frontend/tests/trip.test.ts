@@ -1,15 +1,8 @@
 import { get } from 'svelte/store';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import * as db from '../src/lib/db';
-import {
-  addItem,
-  completeTrip,
-  loadStoresFromDb,
-  runSyncNow,
-  setTick,
-  activeItems,
-} from '../src/lib/stores';
-import { routeFetch, seedItem, configureTestApi, activeNames } from './helpers';
+import { addItem, completeTrip, loadStoresFromDb, setTick, activeItems } from '../src/lib/stores';
+import { routeFetch, seedItem, configureTestApi, activeNames, runSyncNow } from './helpers';
 
 beforeEach(configureTestApi);
 

@@ -20,9 +20,7 @@
   let decisions = $state<TripDecision[]>([]);
   // Bought (ticked) decisions are built up front; unticked items then get
   // ONE-tap keep/drop, presented one at a time (US2-2).
-  const bought = $derived(
-    ticked.map((i) => ({ item_id: i.id, outcome: 'bought' as const })),
-  );
+  const bought = $derived(ticked.map((i) => ({ item_id: i.id, outcome: 'bought' as const })));
   const current = $derived(unticked[step] ?? null);
 
   function finish() {
@@ -48,21 +46,22 @@
           onclick={() => {
             decisions = [...decisions, { item_id: current.id, outcome: 'kept' }];
             step += 1;
-          }}
-        >Keep on list</button>
+          }}>Keep on list</button
+        >
         <button
           class="btn-primary"
           onclick={() => {
             decisions = [...decisions, { item_id: current.id, outcome: 'not_bought' }];
             step += 1;
-          }}
-        >Drop</button>
+          }}>Drop</button
+        >
       </div>
     {:else}
       <h2>Trip done</h2>
       <p>
         {ticked.length} item{ticked.length === 1 ? '' : 's'} go to history.
-        {#if decisions.length > 0}{decisions.length} decisions queued.{:else if unticked.length === 0}Nothing left to decide.{/if}
+        {#if decisions.length > 0}{decisions.length} decisions queued.{:else if unticked.length === 0}Nothing
+          left to decide.{/if}
       </p>
       <div class="actions">
         <button class="btn-ghost" onclick={onclose}>Cancel</button>

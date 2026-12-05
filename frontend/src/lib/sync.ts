@@ -1,8 +1,9 @@
 // T020 — sync loop per contracts/api.md client sync loop:
 //   1. reads render from IndexedDB (stores.ts); 2. push outbox (adopt applied,
-//   handle merged_into, clear pushed); 3. pull with watermark; 4. triggers:
-//   online, focus, 60 s visible timer, debounced 2 s post-mutation;
-//   5. failure never throws to the UI — outbox retained + quiet chip (FR-014).
+//   clear pushed); 3. pull with watermark; 4. triggers:
+//   online, focus, visible timer (only while the SSE stream is down),
+//   debounced 2 s post-mutation; 5. failure never throws to the UI —
+//   outbox retained + quiet chip (FR-014).
 import { apiPull, apiPush, type ApiItem, type AppliedEntry, type AppliedList } from './api';
 import * as db from './db';
 import type { Item, OutboxStored } from './db';
@@ -11,6 +12,12 @@ import { logBreadcrumb } from './log';
 import * as oidc from './oidc';
 import { nameKey } from './validate';
 import { reconcileActiveList } from './active-list';
+import {
+  SYNC_DEBOUNCE_MS,
+  POLL_INTERVAL_MS,
+  SSE_MAX_BACKOFF_MS,
+  HISTORY_RECONCILE_MS,
+} from './timings';
 import {
   flushHistoryDeletes,
   reconcileHistoryFromServer,
@@ -32,20 +39,30 @@ function setStatus(s: SyncStatusValue): void {
   statusConsumer?.(s);
 }
 
-const syncCompleteListeners: (() => void)[] = [];
-export function onSyncComplete(fn: () => void): void {
+const syncCompleteListeners: ((reconciledHistory: boolean) => void)[] = [];
+export function onSyncComplete(fn: (reconciledHistory: boolean) => void): void {
   syncCompleteListeners.push(fn);
 }
-function emitComplete(): void {
-  for (const fn of [...syncCompleteListeners]) fn();
+function emitComplete(reconciledHistory: boolean): void {
+  for (const fn of [...syncCompleteListeners]) fn(reconciledHistory);
 }
 
 let inFlight = false;
-export function isSyncing(): boolean {
-  return inFlight;
+
+// ---- A2 — history reconcile churn gate ----
+// Full GET /history reconciles are the heaviest part of every sync. They now
+// happen: once per session, when >HISTORY_RECONCILE_MS has passed since the
+// last one, or immediately after one of OUR trips (completeTrip sets the flag
+// below — the trip just changed history server-side).
+let lastHistoryReconcile: number | null = null;
+let historyReconcileRequested = false;
+
+/** Set by stores.completeTrip: reconcile history on the very next sync. */
+export function requestHistoryReconcile(): void {
+  historyReconcileRequested = true;
 }
 
-export async function runSync(_reason = 'manual'): Promise<void> {
+export async function runSync(): Promise<void> {
   if (inFlight) return;
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     setStatus('offline');
@@ -53,16 +70,28 @@ export async function runSync(_reason = 'manual'): Promise<void> {
   }
   inFlight = true;
   setStatus('syncing');
+  // A2 — full reconcile only when it has a reason to happen (see gate above).
+  let reconciledHistory = false;
   try {
     // 2. push outbox
     await flushOutbox();
     // 3. pull watermark upsert
     await pullChanges();
-    // History foundation (T028): full history reconcile + queued X-deletes.
-    await reconcileHistoryFromServer();
+    // History foundation (T028): full history reconcile only when gated in,
+    // plus the (cheap) queued X-deletes flush on every pass.
+    const due =
+      lastHistoryReconcile === null ||
+      Date.now() - lastHistoryReconcile > HISTORY_RECONCILE_MS ||
+      historyReconcileRequested;
+    if (due) {
+      await reconcileHistoryFromServer();
+      lastHistoryReconcile = Date.now();
+      historyReconcileRequested = false;
+      reconciledHistory = true;
+    }
     await flushHistoryDeletes();
     setStatus('idle');
-    emitComplete();
+    emitComplete(reconciledHistory);
   } catch {
     // Quiet: outbox retained, chip flips to "syncing…" — never an error dialog.
     setStatus('error');
@@ -87,7 +116,8 @@ async function flushOutbox(): Promise<void> {
       // feature-003 — the full ordered id array rides as ONE op (schema v3)
       if (e.op === 'reorder_lists') return { op: 'reorder_lists', order: e.order };
       // feature-004 — flat wire shape: { list_id, order: [item ids] } (schema v4)
-      if (e.op === 'reorder_items') return { op: 'reorder_items', list_id: e.list_id, order: e.order };
+      if (e.op === 'reorder_items')
+        return { op: 'reorder_items', list_id: e.list_id, order: e.order };
       return { op: 'delete_list', list_id: e.list_id };
     }),
   });
@@ -154,9 +184,10 @@ async function flushOutbox(): Promise<void> {
     if (entry.op === 'reorder_lists') {
       // feature-003 — confirmed by the applied.lists echo (whose adoption
       // above also re-persists the server's sort_order on every row).
-      if (appliedLists === undefined || appliedLists.length > 0) {
-        seqsDone.push(entry.seq);
-      }
+      // A3/A5 — an EXPLICIT empty `lists` array IS the confirmation too:
+      // the server consumed the mutation and had nothing to re-echo; only the
+      // ABSENT section (no echo support) was confirmed best-effort before.
+      seqsDone.push(entry.seq);
       continue;
     }
     if (entry.op === 'reorder_items') {
@@ -169,10 +200,6 @@ async function flushOutbox(): Promise<void> {
     }
     const applied = appliedById.get(entry.item.id);
     if (applied) {
-      if (applied.merged_into) {
-        // Dedupe hit: folded into the existing active item — adopt the survivor.
-        await adoptSurvivor(entry.item.id, applied.merged_into);
-      }
       seqsDone.push(entry.seq);
     }
     // No applied entry → not confirmed; keep queued for retry.
@@ -188,7 +215,7 @@ async function flushOutbox(): Promise<void> {
   );
   if (reorderedEchoes.size > 0) {
     for (const a of appliedItems) {
-      if (a.merged_into || !reorderedEchoes.has(a.id)) continue;
+      if (!reorderedEchoes.has(a.id)) continue;
       const existing = await db.getItem(a.id);
       if (!existing) continue;
       const merged: Item = { ...existing };
@@ -213,23 +240,6 @@ function extractAppliedLists(res: {
   const nested = (res as { applied?: { lists?: AppliedList[] } }).applied?.lists;
   if (Array.isArray(nested)) return nested;
   return undefined;
-}
-
-/** merged_into adoption: local row is re-keyed onto the server survivor; queued
- * mutations referencing the old client id are remapped (T021). */
-async function adoptSurvivor(oldId: string, survivorId: string): Promise<void> {
-  const local = await db.getItem(oldId);
-  if (local) {
-    const adopted: Item = { ...local, id: survivorId, name_key: nameKey(local.name) };
-    await db.putItem(adopted);
-    await db.deleteItemDoc(oldId);
-  }
-  const entries = await db.getOutbox();
-  for (const e of entries) {
-    if (e.op === 'upsert_item' && e.item.id === oldId) {
-      await db.updateOutboxEntry({ ...e, item: { ...e.item, id: survivorId } });
-    }
-  }
 }
 
 // ---- pull ----
@@ -285,7 +295,7 @@ function overlayPendingFields(server: Item, pendingUpserts: UpsertEntry[]): Item
 
 export async function pullChanges(): Promise<void> {
   const watermark = (await db.getState<number>('watermark')) ?? 0;
-  const res = await apiPull({ watermark, include_history: true });
+  const res = await apiPull({ watermark });
 
   // T011 — the pull applies `lists` into the lists store FIRST (a watermark-0
   // snapshot includes ALL lists, tombstoned ones too, so devices can retire
@@ -363,8 +373,17 @@ export function schedulePostMutationSync(): void {
   if (postMutationTimer) clearTimeout(postMutationTimer);
   postMutationTimer = setTimeout(() => {
     postMutationTimer = null;
-    void runSync('mutation');
-  }, 2000);
+    void runSync();
+  }, SYNC_DEBOUNCE_MS);
+}
+
+/** Cancels a pending debounced post-mutation sync (used on sign-out and by the
+ * test suite to keep the debounce timer from leaking between tests). */
+export function cancelScheduledSync(): void {
+  if (postMutationTimer) {
+    clearTimeout(postMutationTimer);
+    postMutationTimer = null;
+  }
 }
 
 /** Flushes the outbox via Background Sync when the browser supports it. */
@@ -380,25 +399,26 @@ export async function requestBackgroundSync(): Promise<void> {
   }
 }
 
-/** Triggers: online event, focus, 5 s visible timer, SSE server push, bg-sync. */
+/** Triggers: online event, focus, 5 s visible poll (only while the SSE stream
+ * is down), SSE server push, bg-sync. */
 export function initSyncTriggers(): void {
   if (typeof window === 'undefined') return;
 
-  window.addEventListener('online', () => void runSync('online'));
-  window.addEventListener('focus', () => void runSync('focus'));
+  window.addEventListener('online', () => void runSync());
+  window.addEventListener('focus', () => void runSync());
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') void runSync('visible');
+    if (document.visibilityState === 'visible') void runSync();
   });
   // SC-002 wants partner edits visible within seconds; SSE is the fast path,
-  // this 5 s poll is the fallback (e.g. EventSource refused).
+  // this poll is the fallback while the EventSource is down/refused (A5).
   window.setInterval(() => {
-    if (document.visibilityState === 'visible') void runSync('timer5s');
-  }, 5_000);
+    if (document.visibilityState === 'visible' && !streamConnected) void runSync();
+  }, POLL_INTERVAL_MS);
 
   if (navigator.serviceWorker) {
     navigator.serviceWorker.addEventListener('message', (event) => {
       const data = (event as MessageEvent).data;
-      if (data?.type === 'SHOPLIST_SYNC_TRIGGER') void runSync('bg-sync');
+      if (data?.type === 'SHOPLIST_SYNC_TRIGGER') void runSync();
     });
   }
 
@@ -408,16 +428,23 @@ export function initSyncTriggers(): void {
 // ---- SSE server push (fast path for instant cross-device updates) ----
 
 let streamStarted = false;
+/** Whether the EventSource is currently connected — gates the visible poll. */
+let streamConnected = false;
 
 async function startEventStream(): Promise<void> {
   if (streamStarted || typeof EventSource === 'undefined' || !navigator.onLine) return;
   streamStarted = true;
+  // A5 — exponential reconnect backoff: 5 s base, ×2 up to 60 s, ±20 % jitter;
+  // reset to the base after a SUCCESSFUL connection so a healthy stream never
+  // inherits an unhealthy stretch's delay.
+  let backoffMs = POLL_INTERVAL_MS;
   for (;;) {
-    let waitMs = 5000;
+    let waitMs = backoffMs;
     try {
       const token = await oidc.ensureFreshToken();
       if (token) {
         await openEventStream(token);
+        backoffMs = POLL_INTERVAL_MS; // success — reset the ladder
       } else {
         waitMs = 10000; // signed out; the sign-in flow will re-enter
       }
@@ -425,6 +452,10 @@ async function startEventStream(): Promise<void> {
       /* retry with backoff below */
     }
     if (!navigator.onLine) waitMs = 15000;
+    if (waitMs === backoffMs) {
+      backoffMs = Math.min(backoffMs * 2, SSE_MAX_BACKOFF_MS);
+      waitMs = backoffMs + (Math.random() * 0.4 - 0.2) * backoffMs;
+    }
     await sleep(waitMs);
   }
 }
@@ -440,26 +471,24 @@ function openEventStream(token: string): Promise<void> {
       }
       resolve();
     };
-    es.onopen = () => undefined; // connected; messages follow
+    es.onopen = () => {
+      streamConnected = true; // connected; messages follow, poll can rest
+    };
     es.onmessage = (ev) => {
       try {
         const payload = (ev as MessageEvent).data as string;
-        if (payload === 'changed') void runSync('server-push');
+        if (payload === 'changed') void runSync();
       } catch {
         /* ignore malformed frames */
       }
     };
-    es.onerror = finish; // EventSource cannot recover its token; reopen fresh
+    es.onerror = () => {
+      streamConnected = false; // EventSource cannot recover its token; reopen fresh
+      finish();
+    };
   });
 }
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
-}
-
-export function clearPostMutationTimerForTests(): void {
-  if (postMutationTimer) {
-    clearTimeout(postMutationTimer);
-    postMutationTimer = null;
-  }
 }

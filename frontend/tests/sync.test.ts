@@ -1,15 +1,8 @@
-import { get } from 'svelte/store';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import * as db from '../src/lib/db';
-import {
-  activeItems,
-  loadStoresFromDb,
-  runSyncNow,
-  addItem,
-  saveItemEdit,
-} from '../src/lib/stores';
-import { pullChanges, initSyncTriggers } from '../src/lib/sync';
-import { routeFetch, seedItem, apiItemOf, configureTestApi } from './helpers';
+import { loadStoresFromDb, addItem } from '../src/lib/stores';
+import { pullChanges, initSyncTriggers, requestHistoryReconcile } from '../src/lib/sync';
+import { routeFetch, seedItem, apiItemOf, configureTestApi, runSyncNow } from './helpers';
 
 beforeEach(configureTestApi);
 
@@ -101,62 +94,60 @@ describe('sync loop (T020/T021)', () => {
     expect(await db.getOutbox()).toHaveLength(0);
   });
 
-  it('adopts the merged_into survivor id and remaps queued edits (dedupe, T021)', async () => {
-    const local = await addItem({ name: 'melk' }); // User B added it too, offline
-    void local;
-
-    // Simulate: push succeeded but folded into User B's surviving row.
+  it('gates the full history reconcile (A2): skipped inside the window, forced by our own trip', async () => {
+    let historyGets = 0;
     vi.stubGlobal(
       'fetch',
       routeFetch({
-        push: () =>
-          Response.json({
-            applied: [
-              {
-                id: get(activeItems)[0].id,
-                rev: 20,
-                updated_at: '2026-11-21T00:00:00Z',
-                merged_into: 'srv-1',
-              },
-            ],
-          }),
-        pull: () =>
-          Response.json({
-            watermark: 20,
-            items: [
-              {
-                id: 'srv-1',
-                name: 'melk',
-                quantity: '2x',
-                note: null,
-                status: 'active',
-                staple: false,
-                tombstone: false,
-                created_by: 'user-b',
-                rev: 20,
-              },
-            ],
-            history: [],
-          }),
+        push: () => Response.json({ applied: { items: [], lists: [] } }),
+        pull: () => Response.json({ watermark: 1, items: [], history: [] }),
+        getHistory: () => {
+          historyGets++;
+          return Response.json([]);
+        },
+      }),
+    );
+
+    // round 1: reconcile happens whenever the gate says due (first-ever or
+    // >10 min since the last one — module state may already be warm here)
+    expect(await runSyncNow('a')).toBe('idle');
+    const afterFirst = historyGets;
+
+    // round 2 seconds later: well inside the 10-minute window → no new GET /history
+    expect(await runSyncNow('b')).toBe('idle');
+    expect(historyGets).toBe(afterFirst);
+
+    // our own trip requests an immediate reconcile (flag from completeTrip)
+    requestHistoryReconcile();
+    expect(await runSyncNow('c')).toBe('idle');
+    expect(historyGets).toBe(afterFirst + 1);
+  });
+
+  it('confirms reorder_lists on an EXPLICIT empty applied.lists echo (A3/A5)', async () => {
+    // any live list op is enough — enqueue a no-op-shaped reorder manually
+    await db.enqueueOutbox({
+      op: 'reorder_lists',
+      order: ['l-1', 'l-2'],
+      ts: new Date().toISOString(),
+    });
+    let pushBody: unknown;
+    vi.stubGlobal(
+      'fetch',
+      routeFetch({
+        push: (body) => {
+          pushBody = body;
+          // explicit `lists: []` — the authoritative-confirmation case
+          return Response.json({ applied: { items: [], lists: [] } });
+        },
+        pull: () => Response.json({ watermark: 5, items: [], history: [] }),
       }),
     );
 
     expect(await runSyncNow('test')).toBe('idle');
-    await loadStoresFromDb();
-
-    // exactly one active melk, under the survivor id
-    const list = get(activeItems);
-    expect(list).toHaveLength(1);
-    expect(list[0].id).toBe('srv-1');
-    expect(list[0].quantity).toBe('2x');
-    expect(await db.getItem(local!.id)).toBeUndefined();
-
-    // further edits target the survivor id (adoption of remote id)
-    await saveItemEdit(list[0], { name: 'melk', quantity: '3x', note: null, staple: false });
-    const outbox = await db.getOutbox();
-    expect(outbox).toHaveLength(1);
-    expect((outbox[0] as { item: { id: string; quantity?: string } }).item.id).toBe('srv-1');
-    expect((outbox[0] as { item: { quantity?: string } }).item.quantity).toBe('3x');
+    expect((pushBody as { mutations: { op: string }[] }).mutations.map((m) => m.op)).toContain(
+      'reorder_lists',
+    );
+    expect(await db.getOutbox()).toHaveLength(0); // confirmed + cleared
   });
 
   it('pull upserts rows into IndexedDB and keeps local tick state on known rows', async () => {

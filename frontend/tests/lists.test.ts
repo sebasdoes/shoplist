@@ -10,15 +10,13 @@ import {
   createList,
   completeTrip,
   deleteList,
-  flushUndoTimersForTests,
   historySorted,
   loadStoresFromDb,
-  runSyncNow,
   setActiveList,
   setTick,
   undoDeleteList,
 } from '../src/lib/stores';
-import { configureTestApi, activeNames } from './helpers';
+import { configureTestApi, activeNames, runSyncNow, flushUndoTimersForTests } from './helpers';
 
 beforeEach(configureTestApi);
 

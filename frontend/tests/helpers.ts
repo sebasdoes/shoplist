@@ -9,9 +9,21 @@ import {
   deleteItem,
   saveItemEdit,
   toggleTick,
+  undoTimers,
+  lastRemoved,
+  listUndoTimers,
+  removedLists,
+  pendingDeletes,
+  itemsStore,
+  historyStore,
+  listsStore,
+  syncStatus,
+  userStore,
+  activeListId,
 } from '../src/lib/stores';
 import { configureApi } from '../src/lib/api';
-import { clearPostMutationTimerForTests } from '../src/lib/sync';
+import { cancelScheduledSync, runSync } from '../src/lib/sync';
+import { flushHistoryDeletes } from '../src/lib/history';
 
 type FetchFn = ReturnType<typeof vi.fn>;
 
@@ -117,4 +129,56 @@ export async function tickItem(item: Item) {
   await setTick(item, true);
 }
 
-export { clearPostMutationTimerForTests, addItem, toggleTick, deleteItem, saveItemEdit, db };
+// ---- test-only hooks (G2 — moved out of the prod modules) ----
+
+/** Cancels the debounced post-mutation sync so it never leaks into the next test. */
+export function clearPostMutationTimerForTests(): void {
+  cancelScheduledSync();
+}
+
+/** Resets every store to its fresh-session shape. */
+export function resetStoresForTests(): void {
+  itemsStore.set([]);
+  historyStore.set([]);
+  listsStore.set([]);
+  activeListId.set(db.DEFAULT_LIST_ID);
+  syncStatus.set('idle');
+  userStore.set(null);
+  pendingDeletes.set(new Set());
+}
+
+/** Sync now and return the resulting chip status. */
+export async function runSyncNow(_reason = 'manual'): Promise<string> {
+  await runSync();
+  return get(syncStatus);
+}
+
+/** Resolves all pending undo windows immediately. */
+export async function flushUndoTimersForTests(): Promise<void> {
+  for (const [, t] of undoTimers) clearTimeout(t);
+  undoTimers.clear();
+  pendingDeletes.set(new Set());
+  lastRemoved.clear();
+  // list undo windows: queue their delete_list mutations now
+  for (const id of [...listUndoTimers.keys()]) {
+    clearTimeout(listUndoTimers.get(id));
+    listUndoTimers.delete(id);
+    if (removedLists.has(id)) removedLists.delete(id);
+    await db.enqueueOutbox({ op: 'delete_list', list_id: id, ts: new Date().toISOString() });
+  }
+  // only for lists that still exist as tombstoned (deletes that were flushed
+  // above); an undone list must NOT be deleted
+  const tombstoned = new Set((await db.getAllLists()).filter((l) => l.tombstone).map((l) => l.id));
+  const outbox = await db.getOutbox();
+  const stale = outbox
+    .filter((e) => e.op === 'delete_list' && !tombstoned.has(e.list_id))
+    .map((e) => e.seq);
+  await db.deleteOutboxSeqs(stale);
+  try {
+    await flushHistoryDeletes();
+  } catch {
+    /* quiet */
+  }
+}
+
+export { addItem, toggleTick, deleteItem, saveItemEdit, db };

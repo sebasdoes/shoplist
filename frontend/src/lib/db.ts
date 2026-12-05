@@ -2,6 +2,8 @@
 // Stores: items, history, outbox (mutations or trip events with client uuids),
 // state (watermark, tokens, pending flags).
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
+import type { WireItemMutation, WireTrip, WireCreateList, WireOutcome } from './wire-types';
+import { logBreadcrumb } from './log';
 
 export type ItemStatus = 'active' | 'completed' | 'dropped';
 
@@ -61,31 +63,20 @@ export interface HistoryEntry {
   rev: number;
 }
 
-export type TripOutcome = 'bought' | 'kept' | 'not_bought';
+export type TripOutcome = WireOutcome;
 
 export interface TripDecision {
   item_id: string;
   outcome: TripOutcome;
 }
 
-export interface PushTrip {
-  id: string;
-  /** Trips are scoped to ONE list; decisions resolve within it (FR-017). */
-  list_id: string;
-  decisions: TripDecision[];
-}
+/** Shared with api.ts via wire-types.ts. */
+export type PushTrip = WireTrip;
 
-/** Item payload shaped exactly for POST /sync/push `upsert_item` (contracts/api.md). */
-export interface OutboxItemMutation {
-  id: string;
-  /** Owning list — REQUIRED by the v2 contract on every upsert_item. */
-  list_id: string;
-  name?: string;
-  quantity?: string | null;
-  note?: string | null;
-  staple?: boolean;
-  tombstone?: boolean;
-}
+/** Shared with api.ts (api.PushItemMutation) via wire-types.ts. */
+export type OutboxItemMutation = WireItemMutation;
+
+export type CreateListPayload = WireCreateList;
 
 export type OutboxEntry =
   | {
@@ -105,7 +96,7 @@ export type OutboxEntry =
   // T011 — list ops ride the SAME outbox (FR-022)
   | {
       op: 'create_list';
-      list: { id: string; name: string };
+      list: CreateListPayload;
       ts: string;
       seq?: number;
     }
@@ -165,43 +156,75 @@ const DB_VERSION = 2;
 
 let dbp: Promise<IDBPDatabase<ShoplistDB>> | null = null;
 
+/** A4 — one delayed retry after a failed open (e.g. a transiently blocked
+ * upgrade while another tab holds an old connection). Without this a single
+ * failed open bricks the whole session; the retry re-arms `dbp` so later
+ * operations connect on their own. */
+let retryPending = false;
+const DB_RETRY_MS = 1000;
+
+function openShoplistDb(): Promise<IDBPDatabase<ShoplistDB>> {
+  return openDB<ShoplistDB>(DB_NAME, DB_VERSION, {
+    upgrade(db, oldVersion, _newVersion, tx) {
+      if (oldVersion < 1) {
+        const items = db.createObjectStore('items', { keyPath: 'id' });
+        items.createIndex('by_rev', 'rev');
+        items.createIndex('by_status', 'status');
+
+        const history = db.createObjectStore('history', { keyPath: 'id' });
+        history.createIndex('by_occurred_at', 'occurred_at');
+        history.createIndex('by_rev', 'rev');
+
+        db.createObjectStore('outbox', { keyPath: 'seq', autoIncrement: true });
+        db.createObjectStore('state');
+      }
+      // T006 — v1→v2: add the `lists` store. Existing local DBs only hold
+      // mirrored subsets (single-list server), so the migration drops the
+      // item/history mirrors and resets `state` to clear the watermark,
+      // forcing a full watermark-0 snapshot (lists included). The OUTBOX is
+      // deliberately NOT cleared: queued FR-022 mutations must survive every
+      // upgrade, and the reset watermark pull leaves locally-pending (outbox-
+      // queued) edits intact anyway (per-field overlay in pullChanges).
+      // A7 — `state` is no longer wiped wholesale: ONLY the watermark keys are
+      // deleted, so an in-flight OIDC session (`session`) and queued history
+      // X-deletes (`pending_history_deletes`) survive the upgrade. The
+      // createObjectStore call is guarded so a future DB_VERSION bump
+      // (oldVersion ≥ 2, `lists` already present) cannot crash with
+      // ConstraintError on the existing store.
+      if (!db.objectStoreNames.contains('lists')) {
+        db.createObjectStore('lists', { keyPath: 'id' });
+      }
+      // exactly the v1→v2 bump: later upgrades manage their own migration
+      if (oldVersion >= 1 && oldVersion < 2) {
+        tx.objectStore('items').clear();
+        tx.objectStore('history').clear();
+        // outbox intentionally NOT cleared — queued mutations survive
+        const state = tx.objectStore('state');
+        state.delete('watermark'); // sync watermark — full resync next pull
+        state.delete('upstream_watermark'); // legacy key name, if ever written
+        // stale pointer: the lists store was just reseeded, re-resolve (FR-020)
+        state.delete('active_list');
+        // 'session' + 'pending_history_deletes' PRESERVED (A7)
+      }
+    },
+  });
+}
+
 export function initDb(): Promise<IDBPDatabase<ShoplistDB>> {
   if (!dbp) {
-    dbp = openDB<ShoplistDB>(DB_NAME, DB_VERSION, {
-      upgrade(db, oldVersion, _newVersion, tx) {
-        if (oldVersion < 1) {
-          const items = db.createObjectStore('items', { keyPath: 'id' });
-          items.createIndex('by_rev', 'rev');
-          items.createIndex('by_status', 'status');
-
-          const history = db.createObjectStore('history', { keyPath: 'id' });
-          history.createIndex('by_occurred_at', 'occurred_at');
-          history.createIndex('by_rev', 'rev');
-
-          db.createObjectStore('outbox', { keyPath: 'seq', autoIncrement: true });
-          db.createObjectStore('state');
-        }
-        // T006 — v1→v2: add the `lists` store. Existing local DBs only hold
-        // mirrored subsets (single-list server), so the migration drops the
-        // item/history mirrors and resets `state` to clear the watermark,
-        // forcing a full watermark-0 snapshot (lists included). The OUTBOX is
-        // deliberately NOT cleared: queued FR-022 mutations must survive every
-        // upgrade, and the reset watermark pull leaves locally-pending (outbox-
-        // queued) edits intact anyway (per-field overlay in pullChanges).
-        // The createObjectStore call is guarded so a future DB_VERSION bump
-        // (oldVersion ≥ 2, `lists` already present) cannot crash with
-        // ConstraintError on the existing store.
-        if (!db.objectStoreNames.contains('lists')) {
-          db.createObjectStore('lists', { keyPath: 'id' });
-        }
-        // exactly the v1→v2 bump: later upgrades manage their own migration
-        if (oldVersion >= 1 && oldVersion < 2) {
-          tx.objectStore('items').clear();
-          tx.objectStore('history').clear();
-          // outbox intentionally NOT cleared — queued mutations survive
-          tx.objectStore('state').clear();
-        }
-      },
+    dbp = openShoplistDb().catch((err) => {
+      dbp = null;
+      void logBreadcrumb(
+        `db-open-failed ${err instanceof Error ? `${err.name}: ${err.message}` : String(err)}`,
+      );
+      if (!retryPending) {
+        retryPending = true;
+        setTimeout(() => {
+          retryPending = false;
+          dbp = openShoplistDb();
+        }, DB_RETRY_MS);
+      }
+      throw err;
     });
   }
   return dbp;
@@ -319,11 +342,6 @@ export async function getState<T>(key: string): Promise<T | null> {
 export async function setState(key: string, value: unknown): Promise<void> {
   const db = await conn();
   await db.put('state', value as never, key);
-}
-
-export async function deleteState(key: string): Promise<void> {
-  const db = await conn();
-  await db.delete('state', key);
 }
 
 // ---- test helpers ----

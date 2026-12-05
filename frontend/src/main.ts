@@ -1,6 +1,7 @@
 import { mount } from 'svelte';
 import './app.css';
 import App from './App.svelte';
+import { SW_UPDATE_CHECK_MS } from './lib/timings';
 
 // FR-013: precached app shell, updated in the background WITHOUT reloading
 // the live page. The default virtual:pwa-register hard-reloads on
@@ -23,7 +24,7 @@ if ('serviceWorker' in navigator) {
           }
         });
       });
-      window.setInterval(() => void reg.update().catch(() => {}), 30 * 60 * 1000);
+      window.setInterval(() => void reg.update().catch(() => {}), SW_UPDATE_CHECK_MS);
       return reg;
     })
     .catch(() => null);

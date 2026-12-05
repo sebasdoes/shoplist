@@ -37,7 +37,6 @@ export function sequenceChanged(before: string[], after: string[]): boolean {
   return before.join('\u0000') !== after.join('\u0000');
 }
 
-
 /** Edge auto-scroll velocity (px/frame) for an active drag.
  *  Within `edge` px of the top/bottom the scroll speeds up linearly to
  *  `maxSpeed`; outside the zones the returned velocity is 0. Negative moves up. */
@@ -52,7 +51,6 @@ export function scrollVelocity(
   if (fromBottom <= edge) return Math.round(maxSpeed * (1 - fromBottom / edge) * 100) / 100;
   return 0;
 }
-
 
 /** feature-008 — gap tolerance: which unticked row does a press at viewport y
  *  belong to? Rows are checked top-to-bottom with their trailing gap included
@@ -94,23 +92,21 @@ export function animateRowShifts(
   excludeId: string | null,
   durationMs = 180,
 ): void {
-  container
-    .querySelectorAll<HTMLElement>('li[data-unticked="true"]')
-    .forEach((el) => {
-      const old = before.get(el.dataset.id!);
-      if (old === undefined || el.dataset.id === excludeId) return;
-      const delta = old - el.getBoundingClientRect().top;
-      if (Math.abs(delta) < 1) return;
-      // slight overshoot at the tail end — rows 'settle' into the pushed-open
-      // gap instead of stopping dead, matching the picked row's spring back
-      el.animate(
-        [
-          { transform: `translateY(${delta}px)` },
-          { transform: 'translateY(0)', offset: 0.85 },
-          { transform: 'translateY(-2px)', offset: 0.95 },
-          { transform: 'translateY(0)' },
-        ],
-        { duration: durationMs, easing: 'ease-out' },
-      );
-    });
+  container.querySelectorAll<HTMLElement>('li[data-unticked="true"]').forEach((el) => {
+    const old = before.get(el.dataset.id!);
+    if (old === undefined || el.dataset.id === excludeId) return;
+    const delta = old - el.getBoundingClientRect().top;
+    if (Math.abs(delta) < 1) return;
+    // slight overshoot at the tail end — rows 'settle' into the pushed-open
+    // gap instead of stopping dead, matching the picked row's spring back
+    el.animate(
+      [
+        { transform: `translateY(${delta}px)` },
+        { transform: 'translateY(0)', offset: 0.85 },
+        { transform: 'translateY(-2px)', offset: 0.95 },
+        { transform: 'translateY(0)' },
+      ],
+      { duration: durationMs, easing: 'ease-out' },
+    );
+  });
 }
