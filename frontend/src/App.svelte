@@ -90,6 +90,12 @@
     if (dragId) event.preventDefault();
   }
 
+  let dragLogSeq = 0;
+  let dragMoveCount = 0;
+  function dragLog(msg: string): void {
+    void logBreadcrumb(`drag#${++dragLogSeq} ${msg}`);
+  }
+
   /** Pending long-press at LIST level (feature-008: gap-tolerant pickup).
    *  The press may land in row padding or BETWEEN rows — pickRow() resolves
    *  the closest row, then the 500ms hold starts the drag. */
@@ -103,6 +109,7 @@
 
   function cancelPendingPress(): void {
     if (press) {
+      dragLog('press-cancel');
       clearTimeout(press.timer);
       press = null;
       detachPendingPressListeners();
@@ -148,9 +155,11 @@
       const started = press;
       press = null;
       detachPendingPressListeners();
+      dragLog('press-fire');
       if (!started) return;
       onHandleDown(started.id, started.listId, event, hitRowElement(container, started.id));
     }, 420);
+    dragLog(`press-start ${event.pointerType} y=${event.clientY}`);
     press = { id: hitId, listId: hitItem.list_id, startX: event.clientX, startY: event.clientY, timer };
     // suppress the Android long-press context menu from press time: Chrome
     // fires its own gesture ~500ms in and pairs it with touchcancel — if it
@@ -213,12 +222,13 @@
       ghost = clone;
     }
     startScrollLoop();
+    dragLog(`drag-start ${event.pointerType}`);
     if (event.pointerType === 'touch') {
       // touch: the browser will pointercancel us at long-press time — ride
       // the un-hijackable touch stream instead (capture is useless here)
       window.addEventListener('touchmove', onTouchMoveDrag, { passive: false });
-      window.addEventListener('touchend', onDragEnd);
-      window.addEventListener('touchcancel', onDragEnd);
+      window.addEventListener('touchend', onTouchEndDrag);
+      window.addEventListener('touchcancel', onTouchCancelDrag);
       window.addEventListener('contextmenu', preventDefaultWhileDragging);
     window.addEventListener('click', suppressDropClick, true);
     dropClickSuppress = true;
@@ -238,7 +248,10 @@
   }
 
   function preventDefaultWhileDragging(event: Event): void {
-    if (dragId || press) event.preventDefault();
+    if (dragId || press) {
+      void logBreadcrumb(`drag#ctx contextmenu prevented (inDrag=${!!dragId})`);
+      event.preventDefault();
+    }
   }
 
   /** After a long-press drag the finger-up synthesizes a click on the row —
@@ -293,6 +306,7 @@
   function onTouchMoveDrag(event: TouchEvent): void {
     if (!dragId) return;
     event.preventDefault(); // block native scroll (would otherwise cancel us)
+    if (++dragMoveCount % 5 === 0) dragLog(`move ${dragMoveCount} y=${event.touches[0]!.clientY}`);
     const before = listContainer ? captureTops(listContainer) : null;
     updateDragAt(event.touches[0]!.clientY);
     requestAnimationFrame(() => {
@@ -303,8 +317,18 @@
   function onPointerCancelDrag(event: PointerEvent): void {
     // touch drags continue via the touch-event path; a chrome pointercancel
     // at long-press time must NOT abort them
+    dragLog(`pointercancel ${event.pointerType} -> ${event.pointerType === 'touch' ? 'ignored' : 'end'}`);
     if (event.pointerType !== 'touch') onDragEnd(event);
   }
+
+  const onTouchEndDrag = () => {
+    dragLog('touchend -> drop');
+    onDragEnd();
+  };
+  const onTouchCancelDrag = () => {
+    dragLog('TOUCHCANCEL -> drop');
+    onDragEnd();
+  };
 
   function onDragEnd(_event: PointerEvent): void {
     if (!dragId) return;
@@ -313,8 +337,8 @@
     window.removeEventListener('pointercancel', onPointerCancelDrag);
     window.removeEventListener('touchmove', blockScrollDuringDrag);
     window.removeEventListener('touchmove', onTouchMoveDrag);
-    window.removeEventListener('touchend', onDragEnd);
-    window.removeEventListener('touchcancel', onDragEnd);
+    window.removeEventListener('touchend', onTouchEndDrag);
+    window.removeEventListener('touchcancel', onTouchCancelDrag);
     window.removeEventListener('contextmenu', preventDefaultWhileDragging);
     window.removeEventListener('click', suppressDropClick, true);
     setTimeout(() => (dropClickSuppress = false), 700);
@@ -322,6 +346,7 @@
     const finalOrder = dragOrder;
     const listId = dragListId;
     const moved = sequenceChanged(startOrder, finalOrder);
+    dragLog(`drag-end moved=${moved}`);
     // choreography: capture the hole-state layout first, then lift state —
     // the ghost flies into the slot & fades, the hole expands back into the
     // real row, and every other row slides to its new spot (FLIP)
