@@ -23,7 +23,6 @@ import app.main
 def _clean_limiter_state():
     """The fixed-window limiter state is module-level — reset between tests."""
     app.main._log_windows.clear()
-    app.main._last_window_prune[0] = 0.0
     yield
     app.main._log_windows.clear()
 
@@ -92,7 +91,6 @@ def test_client_log_window_resets(client):
 def test_client_log_prunes_stale_windows(client):
     """Stale windows are pruned on write, at most once per window length."""
     now = time.monotonic()
-    app.main._last_window_prune[0] = 0.0  # force the once-per-window sweep
     stale = ["stale-1", "stale-2", "stale-3"]
     for ip in stale:
         app.main._log_windows[ip] = [now - app.main.CLIENT_LOG_WINDOW_SECONDS - 1, 30]

@@ -146,20 +146,19 @@ def _client_ip(request: Request) -> str:
 # on write at most once per minute.
 _log_windows: dict[str, list[float]] = {}
 _log_lock = threading.Lock()
-_last_window_prune: list[float] = [0.0]
 
 
 def allow_client_log(ip: str) -> bool:
     """Fixed-window rate limit: ≤30 beacon writes per 60 s window per client IP
-    → False means 429. Stale windows are pruned on write, at most once per
-    window length."""
+    → False means 429. Stale windows are pruned on every write — the dict is
+    tiny (one entry per active client), and gating the sweep on a
+    time.monotonic() delta was wrong: monotonic is boot-based, so the sweep
+    never fired on a freshly booted host (seen as a CI-only flake)."""
     now = time.monotonic()
     with _log_lock:
-        if now - _last_window_prune[0] >= CLIENT_LOG_WINDOW_SECONDS:
-            _last_window_prune[0] = now
-            for stale_ip, (start, _count) in list(_log_windows.items()):
-                if now - start >= CLIENT_LOG_WINDOW_SECONDS:
-                    del _log_windows[stale_ip]
+        for stale_ip, (start, _count) in list(_log_windows.items()):
+            if now - start >= CLIENT_LOG_WINDOW_SECONDS:
+                del _log_windows[stale_ip]
         entry = _log_windows.get(ip)
         if entry is None or now - entry[0] >= CLIENT_LOG_WINDOW_SECONDS:
             entry = [now, 0]
