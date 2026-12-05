@@ -15,10 +15,10 @@ Existing ops gain context; two new ops:
 ]}
 ```
 
-- `upsert_item` items now MUST carry `list_id` (uuid of a live list; 400 + whole-batch rollback otherwise).
+- `upsert_item` items now MUST carry `list_id` (uuid of a live list; otherwise the mutation is reported in `rejected[]` — per-mutation isolation, not whole-batch rollback: **see docs/api.md §Push semantics**).
 - `create_list`: server normalizes/validates the name (trim, 1–100, 422 on violation). Tombstoned names may be reused (names are not unique). `applied` gains a `lists` section: `[{"id", "name", "rev", "tombstone": false}]`.
 - `delete_list`: tombstones the list + cascades tombstones to all its live items. Deleting the LAST live list → `409 {"detail": "cannot delete the last list"}`. Deleting an already-deleted list → no-op success.
-- `trip` op gains `list_id` (uuid); trip decisions resolve items WITHIN that list only. Decisions referencing items from another list → 400, whole transaction rolls back. Duplicate trip id stays a no-op (`duplicate: true`).
+- `trip` op gains `list_id` (uuid); trip decisions resolve items WITHIN that list only; decisions referencing items from another list are reported in `rejected[]` (per-mutation isolation — **see docs/api.md §Push semantics**). Duplicate trip id stays a no-op (`duplicate: true`).
 
 ## Pull (POST /sync/pull)
 

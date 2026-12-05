@@ -41,4 +41,14 @@ Authentication goes through Pocket ID (OIDC, public client, PKCE). This app neve
 
 This constitution supersedes all other practices in this repo. Amendments require a documented reason, an entry in the version history below, and User A's approval. Complexity beyond a user story's acceptance scenarios must be justified against Principle III.
 
-**Version**: 1.3.0 | **Ratified**: 2026-11-21 | **Last Amended**: 2026-11-21
+## Appendix: Approved additions
+
+Additions below were approved by the operator (2026-11/12) without amending a Core Principle in full; each extends behavior beyond the original ratified scope with its justification:
+
+- **SSE fast-sync** (2026-11-21): `GET /api/v1/events?token=` server push so the partner device's open PWA pulls within ~0.5–5 s instead of waiting on the poll. Justification: two-user household needs instant partner sync; no data flows through the stream (`changed` = pull now) and `/sync/pull` still enforces auth.
+- **`/api/v1/log` diagnostics beacon** (2026-11-21): UNAUTHENTICATED browser-side error reporting to the server log — an approved AUTH EXCEPTION, the only such surface besides `/health` and `/config`. Justification: a two-user PWA with no analytics must see client-side errors; it stores nothing, prints one sanitized, rate-limited, size-capped line, and is now hardened against log-forging and abuse.
+- **Quick-add type-to-search** (2026-11-21): decayed-frequency-ranked history suggestions directly in the add bar with remembered quantity/note. Justification: re-buying from history is the daily hot path; zero new data — it reuses the existing global pool.
+- **Per-mutation rejection (`rejected[]`)** (2026-11-21): a poison mutation reports per index instead of failing/rolling back the whole push batch. Justification: whole-batch 400 caused the sync loop to retry forever on one bad entry; isolation keeps the batch committing and the retry loop dead.
+- **Item drag-reorder** (2026-12-01): long-press (420 ms) ghost-lift drag to reorder items within a list; requires `items.sort_order` and the flat `reorder_items` op. Justification: shopping queues depend on purchase order; lists already reordered since v1.2.0 — this completes the pattern for items.
+
+**Version**: 1.4.0 | **Ratified**: 2026-11-21 | **Last Amended**: 2026-12-05

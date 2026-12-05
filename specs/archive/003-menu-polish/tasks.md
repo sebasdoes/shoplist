@@ -13,7 +13,7 @@
 
 - [ ] T001 [P] Failing test first: migration v2→v3 adds `lists.sort_order` (default 0), assigns sequential order by `created_at`, `user_version=3`, idempotent (`server/tests/test_migration3.py`)
 - [ ] T002 Implement the v3 migration + fresh-install schema gains `sort_order` directly
-- [ ] T003 [P] Failing tests: `reorder_lists` op — sets sequential sort_orders, bumps per-row revs (SSE/pull propagate), unknown id → 400 + rollback; `create_list` assigns max+1; pull/push list rows carry `sort_order` (`server/tests/test_lists.py` additions)
+- [ ] T003 [P] Failing tests: `reorder_lists` op — sets sequential sort_orders, bumps per-row revs (SSE/pull propagate), unknown id → rejected[] entry (`server/tests/test_lists.py` additions). *(Push failures are per-mutation `rejected[]`, not whole-batch rollback — docs/api.md §Push semantics.)* `create_list` assigns max+1; pull/push list rows carry `sort_order`
 - [ ] T004 Implement: models (ReorderListsPayload, ListOut/AppliedList + sort_order), sync.apply_reorder_lists, create_list max+1
 
 ## Frontend

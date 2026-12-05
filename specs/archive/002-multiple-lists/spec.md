@@ -1,3 +1,5 @@
+> **STATUS: superseded by docs/spec.md (2026-12-05)** — kept as a historical record; the living behavior spec is `docs/spec.md`, the wire contract is `docs/api.md`.
+
 # Feature Specification: Multiple lists
 
 **Feature Branch**: `002-multiple-lists`

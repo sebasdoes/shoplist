@@ -47,4 +47,4 @@ Deletion cascade: `delete_list` tombstones the list row and tombstones every liv
 ## Validation
 
 - list name: required after trim, 1–100 chars (client + server identical)
-- item create requires a live (non-tombstoned) list_id; unknown/tombstoned list_id → 400 and the whole push transaction rolls back (same atomicity as unknown item in trip decisions)
+- item create requires a live (non-tombstoned) list_id; unknown/tombstoned list_id is now reported per-mutation in `rejected[]` instead of rolling back the whole push — one-line note: **per-mutation isolation, see docs/api.md §Push semantics**
