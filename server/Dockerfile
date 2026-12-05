@@ -1,6 +1,6 @@
 # T014 — single self-contained image: uv builder (python deps) + node builder (PWA bundle),
 # non-root runtime, SQLite in /data volume, frontend served by FastAPI.
-FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim@sha256:a2e8b64aed3382a20c03fc6f1e03fe95fb312425e071ad27d7936a0f02c3e497 AS py-builder
+FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim@sha256:e5b65587bce7de595f299855d7385fe7fca39b8a74baa261ba1b7147afa78e58 AS py-builder
 
 ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy
@@ -9,7 +9,7 @@ WORKDIR /app
 COPY server/pyproject.toml server/uv.lock ./
 RUN uv sync --frozen --no-install-project --no-dev
 
-FROM node:22-alpine@sha256:6a0bf90f61533d4e81c50cde9fef48e29ee57f96ad8c8fe55b1d2dbeb234cb5f AS web-builder
+FROM node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694 AS web-builder
 WORKDIR /web
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci
@@ -18,7 +18,7 @@ ENV VITE_BUILD_SHA=$VITE_BUILD_SHA
 COPY frontend/ ./
 RUN npm run build
 
-FROM python:3.12-slim-bookworm@sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d
+FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
 
 # Non-root runtime user
 RUN useradd --uid 1000 --create-home --shell /usr/sbin/nologin shoplist
