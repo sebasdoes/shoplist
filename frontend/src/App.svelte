@@ -536,7 +536,9 @@
     {/if}
   </div>
 {:else}
-  {#if $syncStatus !== 'idle'}
+  <!-- only surface the sync state when attention is actually needed:
+       offline or a sync error. Routine 'syncing…' is noise. -->
+  {#if $syncStatus === 'offline' || $syncStatus === 'error'}
     <div class="sync-chip" data-status={$syncStatus}>{chipLabel($syncStatus)}</div>
   {/if}
 
