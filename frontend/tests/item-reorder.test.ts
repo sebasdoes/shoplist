@@ -1,4 +1,5 @@
 // T005 — feature-004: drag-reorder of the unticked queue.
+// Behavior spec: docs/spec.md §5 (drag reorder UX) + §2 (items); wire contract: docs/api.md (POST /sync/push → reorder_items).
 // vitest env is node (no DOM pointer events), so the pipeline that pointer
 // release triggers is exercised here while the pointer math lives in
 // src/lib/drag.ts as pure functions with unit coverage below:
@@ -221,7 +222,7 @@ describe('item reordering (feature-004)', () => {
     let pushBody: unknown;
     vi.stubGlobal(
       'fetch',
-      (async (input: RequestInfo | URL, init?: RequestInit) => {
+      (async (input: RequestInfo | URL, _init?: RequestInit) => {
         const url = String(input);
         const body = JSON.parse(String(init?.body ?? '{}'));
         if (url.endsWith('/sync/push')) {
@@ -275,7 +276,7 @@ describe('item reordering (feature-004)', () => {
     await setActiveList(LIST);
     vi.stubGlobal(
       'fetch',
-      (async (input: RequestInfo | URL, init?: RequestInit) => {
+      (async (input: RequestInfo | URL, _init?: RequestInit) => {
         const url = String(input);
         if (url.endsWith('/sync/pull')) {
           return new Response(
