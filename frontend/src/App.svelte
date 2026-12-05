@@ -69,13 +69,26 @@
    *  the finger; the list shows a blank half-height hole at the drop slot. */
   let ghost: HTMLElement | null = null;
   let ghostGrabOffsetY = 0;
+  /** Post-drop display pin: keeps the drag preview on screen while
+   *  reorderItems' optimistic store update is still in flight — without it
+   *  the list visibly snaps back to the stale store order for a frame. */
+  let committedPreview: string[] | null = null;
   let startOrder: string[] = [];
   /** The list <ul> — source of the unticked row rectangles for slot math. */
   let listContainer: HTMLUListElement | null = null;
 
   const untickedOrder = $derived(untickedItems.map((i) => i.id));
-  /** While dragging: the live preview order; otherwise the persisted queue. */
-  const untickedDisplay = $derived(dragId ? dragOrder : untickedOrder);
+  /** While dragging: the live preview order. Right after a drop: the
+   *  committed preview order (pinned until the store catches up). Otherwise
+   *  the persisted queue. */
+  const untickedDisplay = $derived(
+    dragId
+      ? dragOrder
+      : committedPreview &&
+          committedPreview.join('\u0000') !== untickedOrder.join('\u0000')
+        ? committedPreview
+        : untickedOrder,
+  );
   const untickedById = $derived(new Map(untickedItems.map((i) => [i.id, i])));
   const tickedRows = $derived($activeItems.filter((i) => i.ticked));
 
@@ -126,6 +139,7 @@
 
   function onListPointerDown(event: PointerEvent): void {
     if (!DRAG_FROM_LONG_PRESS || dragId || press) return;
+    committedPreview = null;
     if (event.button !== 0) return;
     const container = listContainer;
     if (!container || untickedOrder.length < 2) return;
@@ -190,6 +204,7 @@
     event: PointerEvent,
     captureEl?: HTMLElement | null,
   ): void {
+    committedPreview = null;
     if (dragId || event.button !== 0) return; // already dragging / non-primary
     const container = listContainer;
     if (!container || untickedOrder.length < 2) return; // nothing to rearrange
@@ -364,6 +379,11 @@
     const holeEl = listContainer?.querySelector<HTMLElement>(
       `li[data-id="${CSS.escape(droppedId)}"]`,
     );
+    // commit the preview order to the stores; the DISPLAY stays pinned on the
+    // preview (committedPreview) until the store catches up — no snap-back
+    committedPreview = finalOrder;
+    const commit = moved && listId ? reorderItems(listId, finalOrder) : null;
+    commit?.then(() => setTimeout(() => (committedPreview = null), 300));
     dragId = null;
     cancelAnimationFrame(scrollRaf);
     dragOrder = [];
@@ -380,9 +400,9 @@
           });
         }
       }
+      // ghost settles AFTER the flush, into the real (full-height) row slot
+      settleGhostIntoSlot(droppedId);
     });
-    settleGhostIntoSlot(droppedId);
-    if (moved && listId) void reorderItems(listId, finalOrder); // ONE op per drop
   }
 
   /** feature-009: the ghost flies to the drop slot and fades as the real row
