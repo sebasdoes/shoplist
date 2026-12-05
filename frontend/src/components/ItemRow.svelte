@@ -19,15 +19,20 @@
      * and the tick checkbox is untouched. */
     onhandledown?: (event: PointerEvent) => void;
     /** feature-007 — long-press on the row body starts the drag instead of
-     *  edit (tap still edits). When set, the grip handle is NOT rendered;
-     *  pass onhandledown again to restore the grip. */
-    onlongpressstart?: (item: Item, event: PointerEvent) => void;
+     *  edit (tap still edits). captureEl is the press target element
+     *  (event.currentTarget is already nulled when the 500ms timer fires).
+     *  When set, the grip handle is NOT rendered; pass onhandledown again
+     *  to restore the grip. */
+    onlongpressstart?: (item: Item, event: PointerEvent, captureEl: HTMLElement) => void;
     dragging?: boolean;
   } = $props();
 
   let pressTimer: ReturnType<typeof setTimeout> | undefined;
   /** pointerdown event carried into the long-press callback (drag needs it) */
   let pressEvent: PointerEvent | undefined;
+  /** The row-body element, captured AT pointerdown — event.currentTarget is
+   *  nulled once dispatch ends, and the drag needs it 500ms later. */
+  let pressEl: HTMLElement | undefined;
   /** true right after a long-press fired → swallow the trailing click */
   let longPressFired = false;
   let pressStartX = 0;
@@ -38,6 +43,7 @@
   // does not open after a drop.
   function pressStart(event: PointerEvent) {
     pressEvent = event;
+    pressEl = event.currentTarget as HTMLElement;
     pressStartX = event.clientX;
     pressStartY = event.clientY;
     longPressFired = false;
@@ -45,7 +51,7 @@
     pressTimer = setTimeout(() => {
       if (onlongpressstart) {
         longPressFired = true;
-        onlongpressstart(item, event);
+        onlongpressstart(item, event, pressEl);
       } else {
         onedit(item);
       }

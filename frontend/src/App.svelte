@@ -83,7 +83,12 @@
     if (dragId) event.preventDefault();
   }
 
-  function onHandleDown(id: string, listId: string, event: PointerEvent): void {
+  function onHandleDown(
+    id: string,
+    listId: string,
+    event: PointerEvent,
+    captureEl?: HTMLElement | null,
+  ): void {
     if (dragId || event.button !== 0) return; // already dragging / non-primary
     const container = listContainer;
     if (!container || untickedOrder.length < 2) return; // nothing to rearrange
@@ -102,12 +107,28 @@
     startOrder = untickedOrder;
     dragPointerY = event.clientY;
     startScrollLoop();
-    // capture: pointermove/up keep flowing even when the pointer leaves the row
-    (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
-    window.addEventListener('pointermove', onDragMove);
-    window.addEventListener('pointerup', onDragEnd);
-    window.addEventListener('pointercancel', onDragEnd);
+    if (event.pointerType === 'touch') {
+      // touch: the browser will pointercancel us at long-press time — ride
+      // the un-hijackable touch stream instead (capture is useless here)
+      window.addEventListener('touchmove', onTouchMoveDrag, { passive: false });
+      window.addEventListener('touchend', onDragEnd);
+      window.addEventListener('touchcancel', onDragEnd);
+      window.addEventListener('contextmenu', preventDefaultWhileDragging);
+    } else {
+      // capture: pointermove/up keep flowing even when the pointer leaves the
+      // row. For long-press drags the element must be handed over explicitly —
+      // event.currentTarget is nulled when dispatch ends.
+      const cap = (captureEl ?? (event.currentTarget as HTMLElement | null));
+      cap?.setPointerCapture(event.pointerId);
+      window.addEventListener('pointermove', onDragMove);
+      window.addEventListener('pointerup', onDragEnd);
+      window.addEventListener('pointercancel', onPointerCancelDrag);
+    }
     window.addEventListener('touchmove', blockScrollDuringDrag, { passive: false });
+  }
+
+  function preventDefaultWhileDragging(event: Event): void {
+    if (dragId) event.preventDefault();
   }
 
   /** Edge auto-scroll: keep scrolling while the drag pointer sits near the
@@ -124,22 +145,45 @@
     scrollRaf = requestAnimationFrame(tick);
   }
 
+  /** Shared preview update from a pointer/touch y (document-space slots). */
+  function updateDragAt(clientY: number): void {
+    dragPointerY = clientY;
+    const slot = slotIndexAt(rowRects, clientY + window.scrollY);
+    const next = moveItemToIndex(dragOrder, dragId!, slot);
+    if (sequenceChanged(dragOrder, next)) dragOrder = next; // live preview
+  }
+
   function onDragMove(event: PointerEvent): void {
     if (!dragId || event.pointerId === undefined) return;
-    dragPointerY = event.clientY;
-    // slots live in document space, so the pointer must too — otherwise any
-    // auto-scroll (or a user scroll) desynchronizes the preview
-    const slot = slotIndexAt(rowRects, event.clientY + window.scrollY);
-    const next = moveItemToIndex(dragOrder, dragId, slot);
-    if (sequenceChanged(dragOrder, next)) dragOrder = next; // live preview
+    updateDragAt(event.clientY);
+  }
+
+  /** feature-007: touch takeover. Chrome/Android fire contextmenu + pointercancel
+   *  ~500ms into a long-press, BEFORE the drag can establish touch-action claims —
+   *  pointer events alone cannot carry a long-press drag on touch. Touch events,
+   *  however, are never hijacked: drive the drag from them (SortableJS pattern). */
+  function onTouchMoveDrag(event: TouchEvent): void {
+    if (!dragId) return;
+    event.preventDefault(); // block native scroll (would otherwise cancel us)
+    updateDragAt(event.touches[0]!.clientY);
+  }
+
+  function onPointerCancelDrag(event: PointerEvent): void {
+    // touch drags continue via the touch-event path; a chrome pointercancel
+    // at long-press time must NOT abort them
+    if (event.pointerType !== 'touch') onDragEnd(event);
   }
 
   function onDragEnd(_event: PointerEvent): void {
     if (!dragId) return;
     window.removeEventListener('pointermove', onDragMove);
     window.removeEventListener('pointerup', onDragEnd);
-    window.removeEventListener('pointercancel', onDragEnd);
+    window.removeEventListener('pointercancel', onPointerCancelDrag);
     window.removeEventListener('touchmove', blockScrollDuringDrag);
+    window.removeEventListener('touchmove', onTouchMoveDrag);
+    window.removeEventListener('touchend', onDragEnd);
+    window.removeEventListener('touchcancel', onDragEnd);
+    window.removeEventListener('contextmenu', preventDefaultWhileDragging);
     const finalOrder = dragOrder;
     const listId = dragListId;
     const moved = sequenceChanged(startOrder, finalOrder);
@@ -316,8 +360,8 @@
             onqty={(i, d) => void bumpQuantity(i, d)}
             {...(DRAG_FROM_LONG_PRESS
               ? {
-                  onlongpressstart: (_i, e) =>
-                    onHandleDown(untickedItem.id, untickedItem.list_id, e),
+                  onlongpressstart: (_i, e, el) =>
+                    onHandleDown(untickedItem.id, untickedItem.list_id, e, el),
                 }
               : {
                   onhandledown: (e: PointerEvent) =>
