@@ -222,6 +222,8 @@
     dragOrder = untickedOrder;
     startOrder = untickedOrder;
     dragPointerY = event.clientY;
+    // clear any accidental selection the press created (belt for ::selection)
+    window.getSelection?.().removeAllRanges();
     // lift: clone the row out of the list as a floating ghost
     const liEl = hitRowElement(container, id);
     if (liEl) {

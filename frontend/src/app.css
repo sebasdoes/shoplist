@@ -261,6 +261,23 @@ button.brand-logo {
   font-size: 0.9rem;
 }
 
+/* feature-009: kill the Android tap-highlight rectangle — on text rows it
+   reads as a selection flash while pressing (the UA default is a translucent
+   block over the tapped element). Applied to all elements: it is purely
+   cosmetic overlay, nothing else uses it. */
+* {
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* and belt-and-suspenders: even if a selection range slips through (some
+   WebViews ignore user-select mid-gesture), it renders invisibly */
+.list ::selection,
+.drag-ghost::selection,
+.list ::-moz-selection {
+  background: transparent;
+  color: inherit;
+}
+
 /* feature-009: no text selection anywhere in the app — long-press is a drag
    gesture here, and selection handles fight the pickup on mobile. Inputs
    re-enable text behavior explicitly. */
