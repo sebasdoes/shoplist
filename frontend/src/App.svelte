@@ -72,6 +72,17 @@
   const untickedById = $derived(new Map(untickedItems.map((i) => [i.id, i])));
   const tickedRows = $derived($activeItems.filter((i) => i.ticked));
 
+  /** feature-007 — true: long-press on an item body starts the drag (grip
+   *  handle removed). Flip to false to restore the grip-handle UX unchanged. */
+  const DRAG_FROM_LONG_PRESS = true;
+
+  /** During an active drag, cancel native touch scrolling: mid-gesture
+   *  scrolling would fire pointercancel and abort the drag (long presses
+   *  cannot pre-claim touch-action, so this is the reliable block). */
+  function blockScrollDuringDrag(event: TouchEvent): void {
+    if (dragId) event.preventDefault();
+  }
+
   function onHandleDown(id: string, listId: string, event: PointerEvent): void {
     if (dragId || event.button !== 0) return; // already dragging / non-primary
     const container = listContainer;
@@ -96,6 +107,7 @@
     window.addEventListener('pointermove', onDragMove);
     window.addEventListener('pointerup', onDragEnd);
     window.addEventListener('pointercancel', onDragEnd);
+    window.addEventListener('touchmove', blockScrollDuringDrag, { passive: false });
   }
 
   /** Edge auto-scroll: keep scrolling while the drag pointer sits near the
@@ -127,6 +139,7 @@
     window.removeEventListener('pointermove', onDragMove);
     window.removeEventListener('pointerup', onDragEnd);
     window.removeEventListener('pointercancel', onDragEnd);
+    window.removeEventListener('touchmove', blockScrollDuringDrag);
     const finalOrder = dragOrder;
     const listId = dragListId;
     const moved = sequenceChanged(startOrder, finalOrder);
@@ -301,7 +314,15 @@
             ontoggle={(i) => void toggleTick(i)}
             onedit={(i) => (editing = i)}
             onqty={(i, d) => void bumpQuantity(i, d)}
-            onhandledown={(e) => onHandleDown(untickedItem.id, untickedItem.list_id, e)}
+            {...(DRAG_FROM_LONG_PRESS
+              ? {
+                  onlongpressstart: (_i, e) =>
+                    onHandleDown(untickedItem.id, untickedItem.list_id, e),
+                }
+              : {
+                  onhandledown: (e: PointerEvent) =>
+                    onHandleDown(untickedItem.id, untickedItem.list_id, e),
+                })}
           />
         {/if}
       {/each}

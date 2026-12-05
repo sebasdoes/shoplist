@@ -407,3 +407,35 @@ describe('drag edge auto-scroll velocity', () => {
     expect(scrollVelocity(720, 800)).toBe(0); // just outside the 72px zone
   });
 });
+
+describe('long-press drag mode (feature-007)', () => {
+  it('renders NO grip handle when onlongpressstart is passed (grip ↔ long-press is mutually exclusive)', () => {
+    const item = seedItem({ id: 'i-4', name: 'koffie' });
+    const { html } = render(ItemRow, {
+      props: {
+        item,
+        ontoggle: vi.fn(),
+        onedit: vi.fn(),
+        onqty: vi.fn(),
+        onlongpressstart: vi.fn(),
+      },
+    });
+    expect(html).not.toContain('drag-handle');
+    expect(html).toContain('longpress-drag');
+  });
+
+  it('ticked rows never offer long-press drag styling', () => {
+    const item = seedItem({ id: 'i-5', name: 'thee', ticked: true });
+    const { html } = render(ItemRow, {
+      props: {
+        item,
+        ontoggle: vi.fn(),
+        onedit: vi.fn(),
+        onqty: vi.fn(),
+        onlongpressstart: vi.fn(),
+      },
+    });
+    // ticked rows are not part of the undropped queue — no drag affordance
+    expect(html).not.toContain('drag-handle');
+  });
+});

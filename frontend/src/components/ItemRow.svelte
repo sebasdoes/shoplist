@@ -17,20 +17,56 @@
      * Drag starts ONLY from the handle; long-press edit stays on the row body
      * and the tick checkbox is untouched. */
     onhandledown?: (event: PointerEvent) => void;
+    /** feature-007 — long-press on the row body starts the drag instead of
+     *  edit (tap still edits). When set, the grip handle is NOT rendered;
+     *  pass onhandledown again to restore the grip. */
+    onlongpressstart?: (item: Item, event: PointerEvent) => void;
     dragging?: boolean;
   } = $props();
 
   let pressTimer: ReturnType<typeof setTimeout> | undefined;
+  /** pointerdown event carried into the long-press callback (drag needs it) */
+  let pressEvent: PointerEvent | undefined;
+  /** true right after a long-press fired → swallow the trailing click */
+  let longPressFired = false;
+  let pressStartX = 0;
+  let pressStartY = 0;
 
-  // T030: long-press opens the edit sheet.
-  function pressStart() {
-    pressTimer = setTimeout(() => onedit(item), 500);
+  // T030: long-press gesture. feature-007: with onlongpressstart the 500 ms
+  // hold starts a DRAG; the trailing click is suppressed so the edit sheet
+  // does not open after a drop.
+  function pressStart(event: PointerEvent) {
+    pressEvent = event;
+    pressStartX = event.clientX;
+    pressStartY = event.clientY;
+    longPressFired = false;
+    window.addEventListener('pointermove', cancelOnMove);
+    pressTimer = setTimeout(() => {
+      if (onlongpressstart) {
+        longPressFired = true;
+        onlongpressstart(item, event);
+      } else {
+        onedit(item);
+      }
+    }, 500);
   }
+
+  function cancelOnMove(event: PointerEvent) {
+    // a wobble larger than ~8px means the user intends a scroll, not a press
+    if (
+      Math.abs(event.clientX - pressStartX) > 8 ||
+      Math.abs(event.clientY - pressStartY) > 8
+    ) {
+      pressEnd();
+    }
+  }
+
   function pressEnd() {
     if (pressTimer) {
       clearTimeout(pressTimer);
       pressTimer = undefined;
     }
+    window.removeEventListener('pointermove', cancelOnMove);
   }
 </script>
 
@@ -62,10 +98,20 @@
   />
   <button
     class="item-main"
-    onclick={() => onedit(item)}
+    class:longpress-drag={!!onlongpressstart}
+    onclick={() => {
+      if (longPressFired) {
+        longPressFired = false; // drop just finished — do not open the editor
+        return;
+      }
+      onedit(item);
+    }}
     onpointerdown={pressStart}
     onpointerup={pressEnd}
     onpointerleave={pressEnd}
+    oncontextmenu={(e) => {
+      if (onlongpressstart) e.preventDefault(); // Android long-press menu
+    }}
   >
     <span class="name">
       {item.name}
@@ -168,6 +214,12 @@
     transform: scale(1);
     background: var(--brand-ink);
     clip-path: polygon(14% 44%, 0 65%, 50% 100%, 100% 16%, 80% 3%, 46% 63%);
+  }
+  .item-main.longpress-drag {
+    /* never let a drag-pending touch scroll the page or select text */
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
   }
   .item-main {
     flex: 1;
