@@ -65,6 +65,10 @@
   /** rAF handle for the edge auto-scroll loop while a drag is active. */
   let scrollRaf = 0;
   let dragPointerY = 0;
+  /** feature-009: the lifted row is a fixed-position ghost clone following
+   *  the finger; the list shows a blank half-height hole at the drop slot. */
+  let ghost: HTMLElement | null = null;
+  let ghostGrabOffsetY = 0;
   let startOrder: string[] = [];
   /** The list <ul> — source of the unticked row rectangles for slot math. */
   let listContainer: HTMLUListElement | null = null;
@@ -188,6 +192,20 @@
     dragOrder = untickedOrder;
     startOrder = untickedOrder;
     dragPointerY = event.clientY;
+    // lift: clone the row out of the list as a floating ghost
+    const liEl = hitRowElement(container, id);
+    if (liEl) {
+      const rect = liEl.getBoundingClientRect();
+      ghostGrabOffsetY = event.clientY - rect.top;
+      const clone = liEl.cloneNode(true) as HTMLElement;
+      clone.classList.remove('dragging');
+      clone.classList.add('drag-ghost');
+      clone.style.width = `${rect.width}px`;
+      clone.style.left = `${rect.left}px`;
+      clone.style.top = `${rect.top}px`;
+      document.body.appendChild(clone);
+      ghost = clone;
+    }
     startScrollLoop();
     if (event.pointerType === 'touch') {
       // touch: the browser will pointercancel us at long-press time — ride
@@ -246,6 +264,7 @@
   /** Shared preview update from a pointer/touch y (document-space slots). */
   function updateDragAt(clientY: number): void {
     dragPointerY = clientY;
+    if (ghost) ghost.style.top = `${clientY - ghostGrabOffsetY}px`;
     const slot = slotIndexAt(rowRects, clientY + window.scrollY);
     const next = moveItemToIndex(dragOrder, dragId!, slot);
     if (sequenceChanged(dragOrder, next)) dragOrder = next; // live preview
@@ -255,9 +274,9 @@
     if (!dragId || event.pointerId === undefined) return;
     const before = listContainer ? captureTops(listContainer) : null;
     updateDragAt(event.clientY);
-    // FLIP: rows slide into their new slot instead of snapping (feature-008)
+    // FLIP: rows (including the hole) slide into their new slot (feature-008/009)
     requestAnimationFrame(() => {
-      if (listContainer && before) animateRowShifts(listContainer, before, dragId);
+      if (listContainer && before) animateRowShifts(listContainer, before, null);
     });
   }
 
@@ -271,7 +290,7 @@
     const before = listContainer ? captureTops(listContainer) : null;
     updateDragAt(event.touches[0]!.clientY);
     requestAnimationFrame(() => {
-      if (listContainer && before) animateRowShifts(listContainer, before, dragId);
+      if (listContainer && before) animateRowShifts(listContainer, before, null);
     });
   }
 
@@ -296,15 +315,63 @@
     const finalOrder = dragOrder;
     const listId = dragListId;
     const moved = sequenceChanged(startOrder, finalOrder);
+    // choreography: capture the hole-state layout first, then lift state —
+    // the ghost flies into the slot & fades, the hole expands back into the
+    // real row, and every other row slides to its new spot (FLIP)
+    const beforeHole = listContainer ? captureTops(listContainer) : null;
+    const droppedId = dragId;
+    const holeEl = listContainer?.querySelector<HTMLElement>(
+      `li[data-id="${CSS.escape(droppedId)}"]`,
+    );
     dragId = null;
     cancelAnimationFrame(scrollRaf);
     dragOrder = [];
     rowRects = [];
     startOrder = [];
+    requestAnimationFrame(() => {
+      if (listContainer && beforeHole) animateRowShifts(listContainer, beforeHole, null);
+      if (holeEl) {
+        const h = holeEl.getBoundingClientRect().height;
+        if (Math.abs(h - 30) > 1) {
+          holeEl.animate([{ height: '30px' }, { height: `${h}px` }], {
+            duration: 180,
+            easing: 'cubic-bezier(0.2, 0.8, 0.25, 1)',
+          });
+        }
+      }
+    });
+    settleGhostIntoSlot(droppedId);
     if (moved && listId) void reorderItems(listId, finalOrder); // ONE op per drop
   }
 
-  onDestroy(() => cancelAnimationFrame(scrollRaf));
+  /** feature-009: the ghost flies to the drop slot and fades as the real row
+   *  materializes beneath it. */
+  function settleGhostIntoSlot(id: string): void {
+    if (!ghost) return;
+    const g = ghost;
+    ghost = null;
+    const slot = listContainer?.querySelector<HTMLElement>(
+      `li[data-id="${CSS.escape(id)}"]`,
+    );
+    const cur = g.getBoundingClientRect();
+    const target = slot?.getBoundingClientRect();
+    const dx = target ? target.left + 14 - cur.left : 0;
+    const dy = target ? target.top - cur.top : 0;
+    g.animate(
+      [
+        { transform: 'translate(0, 0)', opacity: 0.85 },
+        { transform: `translate(${dx}px, ${dy}px)`, opacity: 0.85, offset: 0.65 },
+        { transform: `translate(${dx}px, ${dy}px) scale(0.9)`, opacity: 0 },
+      ],
+      { duration: 220, easing: 'cubic-bezier(0.2, 0.8, 0.25, 1)', fill: 'forwards' },
+    );
+    setTimeout(() => g.remove(), 240);
+  }
+
+  onDestroy(() => {
+    cancelAnimationFrame(scrollRaf);
+    ghost?.remove();
+  });
 
   onMount(async () => {
     bootStep('onmount');

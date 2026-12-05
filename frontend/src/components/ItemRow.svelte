@@ -146,14 +146,29 @@
   .drag-handle:active {
     cursor: grabbing;
   }
+  /* feature-009: while dragging, the picked row's slot in the list renders as
+     a BLANK half-height hole — the lifted row is a fixed-position ghost clone
+     that follows the finger. Rows part around the hole, which slides like
+     every other row. */
   .item-row.dragging {
-    position: relative;
-    z-index: 2;
-    /* feature-008 polish: float — shifted right for an open left edge, scaled
-       up, translucent, strongly elevated. The settle-back on drop rides the
-       base transition above. */
-    opacity: 0.7;
-    transform: translateX(14px) scale(1.05);
+    height: 30px;
+    min-height: 30px;
+    margin: 0.3rem 0;
+    padding: 0 0.9rem;
+    background: transparent;
+    border-color: transparent;
+    box-shadow: none;
+  }
+  .item-row.dragging > * {
+    visibility: hidden;
+  }
+  .item-row.drag-ghost {
+    position: fixed;
+    z-index: 60;
+    margin: 0;
+    pointer-events: none;
+    opacity: 0.85;
+    transform: translateX(14px);
     border-color: var(--brand);
     box-shadow:
       0 10px 30px rgb(0 0 0 / 0.45),
