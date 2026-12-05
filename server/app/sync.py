@@ -1,15 +1,17 @@
-"""T018 — push (per-field LWW, tombstones) and pull (watermark, snapshot flag).
+"""T018 — push (per-field LWW, tombstones) and pull (watermark delta).
 
 Constitution v1.3.0: auto-dedupe of identical names is REMOVED — pushes never
 fold onto a survivor, every upsert echoes exactly ONE Applied row.
+Full-snapshot flag and include_history are RETIRED from the wire (see
+contracts/api.md): pull is always a delta and always carries history.
 """
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 import unicodedata
-import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 from . import db
 from .auth import AuthUser
@@ -18,19 +20,20 @@ from .models import (
     AppliedGroup,
     AppliedList,
     ListPayload,
+    Mutation,
     PullRequest,
     PullResponse,
     PushRequest,
     PushResponse,
     RejectedMutation,
+    TripResponse,
     UpsertItem,
     _row_to_history,
     _row_to_item,
     _row_to_list,
 )
 
-# data-model rev: delta cap for the full-snapshot flag
-PULL_SNAPSHOT_THRESHOLD = 500
+logger = logging.getLogger("shoplist")
 
 _FIELD_COLUMNS = {
     "name": "name",
@@ -71,12 +74,11 @@ def _fetch_row(conn: sqlite3.Connection, item_id: str) -> sqlite3.Row | None:
 
 
 def _fetch_applied(row: sqlite3.Row) -> Applied:
-    """Echo the row itself. v1.3.0: merged_into is ALWAYS None (wire compat)."""
+    """Echo the applied row as {id, rev, updated_at} (merged_into retired)."""
     return Applied(
         id=row["id"],
         rev=row["rev"],
         updated_at=row["updated_at"],
-        merged_into=None,
     )
 
 
@@ -99,7 +101,9 @@ def upsert_apply(conn: sqlite3.Connection, item: UpsertItem, user: AuthUser) -> 
     Constitution v1.3.0: NO dedupe, NO merge, NO survivor — a pushed id is
     its own row (same-normalized names coexist on one list). Tombstone
     precedence is kept: a tombstoned row never resurrects. Exactly ONE
-    Applied is returned: the row itself (merged_into stays None)."""
+    Applied is returned: the row itself. The pydantic validator already
+    gates name presence (trimmed 1–200); only the explicit-null case is
+    re-checked here."""
     require_live_list(conn, item.list_id)  # unknown/tombstoned → 400, batch rolls back
     fields = item.provided_fields()
     existing = _fetch_row(conn, item.id)
@@ -108,10 +112,9 @@ def upsert_apply(conn: sqlite3.Connection, item: UpsertItem, user: AuthUser) -> 
         if existing["tombstone"]:
             # Tombstone precedence: a deleted row never resurrects; concurrent edits lose.
             return [_fetch_applied(existing)]
-        if "name" in fields and (item.name is None or not item.name.strip()):
-            # Explicit null/blank name on an existing row violates the contract
-            # (name required after trim, 1–200 chars) — reject instead of writing
-            # an empty name / tripping NOT NULL.
+        if "name" in fields and item.name is None:
+            # Explicit null name on an existing row violates the contract
+            # (name required after trim) — reject instead of writing NULL.
             raise SyncError("name required after trim, 1–200 chars", 422)
         # Plain per-field LWW apply (name included — no fold, no skip).
         _apply_fields(conn, item_id=item.id, fields=fields, item=item, user=user)
@@ -119,11 +122,10 @@ def upsert_apply(conn: sqlite3.Connection, item: UpsertItem, user: AuthUser) -> 
 
     # New row from the server's perspective — always a plain insert.
     is_delete = "tombstone" in fields and item.tombstone is True
-    if not is_delete:
-        # Contract: name required, trimmed 1–200 chars. A pushed {"name": None}
-        # (or blank) on a NEW row must be REJECTED, not inserted with "".
-        if item.name is None or not item.name.strip():
-            raise SyncError("name required after trim, 1–200 chars", 422)
+    if not is_delete and item.name is None:
+        # A pushed {"name": None} (blank names cannot pass pydantic) on a NEW
+        # row must be REJECTED, not inserted with "".
+        raise SyncError("name required after trim, 1–200 chars", 422)
 
     rev = db.next_rev(conn)
     now = db.stamp()
@@ -268,7 +270,7 @@ def _applied_list_row(row: sqlite3.Row) -> AppliedList:
 
 
 def apply_reorder_lists(
-    conn: sqlite3.Connection, payload: list[str], user: AuthUser
+    conn: sqlite3.Connection, payload: Sequence[str], user: AuthUser
 ) -> list[AppliedList]:
     """reorder_lists (feature 003): assigns sort_order = index for each id in the
     given sequence and bumps each row's rev via next_rev, so SSE/feeds and the
@@ -276,16 +278,13 @@ def apply_reorder_lists(
     Unknown or tombstoned id → 400; validation happens BEFORE any write and the
     push transaction rolls back anyway, so a failure leaves the order untouched.
     Wire shape is FLAT: {"op": "reorder_lists", "order": [uuid, ...]} — the
-    full desired sequence, validated here (non-empty, uuids, no duplicates)."""
+    full desired sequence, non-empty and free of duplicates (uuids are gated
+    by the pydantic UuidStr element type)."""
     if not payload:
         raise SyncError("order: the full list sequence is required", 422)
     if len(set(payload)) != len(payload):
         raise SyncError("order: duplicate list ids", 422)
     for list_id in payload:
-        try:
-            uuid.UUID(list_id)
-        except (ValueError, TypeError):
-            raise SyncError(f"order: not a uuid: {list_id}", 422) from None
         row = conn.execute("SELECT * FROM lists WHERE id = ?", (list_id,)).fetchone()
         if row is None:
             raise SyncError(f"unknown list: {list_id}", 400)
@@ -315,18 +314,14 @@ def apply_reorder_items(
     Wire shape is FLAT: {"op": "reorder_items", "list_id": uuid,
     "order": [uuid, ...]} — the client is the final authority and normally
     sends the complete active set; partial sequences are accepted and assign
-    indices only to the listed ids (validation first: non-empty, uuids, no
-    duplicates; 422)."""
+    indices only to the listed ids (validation first: non-empty, no duplicates
+    → 422; uuids are gated by the pydantic UuidStr element type)."""
     require_live_list(conn, list_id)  # unknown/tombstoned list → 400, batch rolls back
     if not order:
         raise SyncError("order: the active item sequence is required", 422)
     if len(set(order)) != len(order):
         raise SyncError("order: duplicate item ids", 422)
     for item_id in order:
-        try:
-            uuid.UUID(item_id)
-        except (ValueError, TypeError):
-            raise SyncError(f"order: not a uuid: {item_id}", 422) from None
         row = _fetch_row(conn, item_id)
         if row is None:
             raise SyncError(f"unknown item: {item_id}", 400)
@@ -347,57 +342,134 @@ def apply_reorder_items(
     return applied
 
 
+def _handle_upsert_item(
+    conn: sqlite3.Connection, mutation: Mutation, user: AuthUser
+) -> tuple[list[Applied], list[AppliedList], None]:
+    """Apply one upsert_item mutation."""
+    assert mutation.item is not None  # enforced by the model validator
+    return upsert_apply(conn, mutation.item, user), [], None
+
+
+def _handle_trip(
+    conn: sqlite3.Connection, mutation: Mutation, user: AuthUser
+) -> tuple[list[Applied], list[AppliedList], TripResponse | None]:
+    """Apply one trip mutation; its echo rides PushResponse.trip (at most one
+    trip per batch — the push() bookkeeping rejects extras)."""
+    from . import trips as trips_mod  # lazy: trips imports sync.SyncError
+
+    assert mutation.trip is not None  # enforced by the model validator
+    return [], [], trips_mod.apply_trip(conn, mutation.trip, user)
+
+
+def _handle_create_list(
+    conn: sqlite3.Connection, mutation: Mutation, user: AuthUser
+) -> tuple[list[Applied], list[AppliedList], None]:
+    """Apply one create_list mutation."""
+    assert mutation.list is not None
+    return [], [apply_create_list(conn, mutation.list, user)], None
+
+
+def _handle_delete_list(
+    conn: sqlite3.Connection, mutation: Mutation, user: AuthUser
+) -> tuple[list[Applied], list[AppliedList], None]:
+    """Apply one delete_list mutation."""
+    assert mutation.list_id is not None
+    return [], [apply_delete_list(conn, mutation.list_id, user)], None
+
+
+def _handle_reorder_lists(
+    conn: sqlite3.Connection, mutation: Mutation, user: AuthUser
+) -> tuple[list[Applied], list[AppliedList], None]:
+    """Apply one reorder_lists mutation."""
+    assert mutation.order is not None
+    return [], apply_reorder_lists(conn, mutation.order, user), None
+
+
+def _handle_reorder_items(
+    conn: sqlite3.Connection, mutation: Mutation, user: AuthUser
+) -> tuple[list[Applied], list[AppliedList], None]:
+    """Apply one reorder_items mutation."""
+    assert mutation.list_id is not None and mutation.order is not None
+    return apply_reorder_items(conn, mutation.list_id, mutation.order, user), [], None
+
+
+_OP_HANDLERS: dict[str, Callable[[sqlite3.Connection, Mutation, AuthUser], tuple[
+    list[Applied], list[AppliedList], TripResponse | None
+]]] = {
+    "upsert_item": _handle_upsert_item,
+    "trip": _handle_trip,
+    "create_list": _handle_create_list,
+    "delete_list": _handle_delete_list,
+    "reorder_lists": _handle_reorder_lists,
+    "reorder_items": _handle_reorder_items,
+}
+
+
 def push(conn: sqlite3.Connection, request: PushRequest, user: AuthUser) -> PushResponse:
+    """Apply a batch of mutations inside ONE BEGIN IMMEDIATE transaction; only
+    transaction + rejection bookkeeping lives here (per-op work is dispatched
+    via _OP_HANDLERS). Per-mutation isolation: one poison mutation (e.g. an
+    upsert for a list tombstoned on another device) is REPORTED in rejected[]
+    instead of failing the whole batch; the client drops the entry at `index`
+    and beacons `detail`. Trip rule: the FIRST trip mutation applies and is
+    echoed in PushResponse.trip; every additional trip is rejected with
+    'only one trip per push', keeping the single trip echo honest."""
     applied: list[Applied] = []
     applied_lists: list[AppliedList] = []
-    trip_response = None
+    trip_response: TripResponse | None = None
     conn.execute("BEGIN IMMEDIATE")
     try:
         db.upsert_user(conn, user.subject, user.name)
         rejected: list[RejectedMutation] = []
+        trip_seen = False
         for index, mutation in enumerate(request.mutations):
+            if mutation.op == "trip":
+                if trip_seen:
+                    rejected.append(
+                        RejectedMutation(
+                            index=index, op=mutation.op, detail="only one trip per push"
+                        )
+                    )
+                    logger.warning(
+                        "push-rejected index=%d op=%s detail=only one trip per push",
+                        index,
+                        mutation.op,
+                    )
+                    continue
+                trip_seen = True
+            handler = _OP_HANDLERS.get(mutation.op)
+            if handler is None:  # unreachable via the API: op is a closed Literal
+                rejected.append(
+                    RejectedMutation(index=index, op=mutation.op, detail="unsupported op")
+                )
+                continue
             # Per-mutation isolation (feature-004 fix): one poison mutation (e.g.
             # an upsert for a list tombstoned on another device) used to 400 the
             # WHOLE batch and retry forever. It's reported instead, the rest
             # applies, and the client drops the entry at `index` + beacons it.
             try:
-                if mutation.op == "upsert_item":
-                    assert mutation.item is not None  # enforced by the model validator
-                    applied.extend(upsert_apply(conn, mutation.item, user))
-                elif mutation.op == "create_list":
-                    assert mutation.list is not None
-                    applied_lists.append(apply_create_list(conn, mutation.list, user))
-                elif mutation.op == "delete_list":
-                    assert mutation.list_id is not None
-                    applied_lists.append(apply_delete_list(conn, mutation.list_id, user))
-                elif mutation.op == "reorder_lists":
-                    assert mutation.order is not None
-                    applied_lists.extend(apply_reorder_lists(conn, mutation.order, user))
-                elif mutation.op == "reorder_items":
-                    assert mutation.list_id is not None and mutation.order is not None
-                    applied.extend(
-                        apply_reorder_items(conn, mutation.list_id, mutation.order, user)
-                    )
-                else:
-                    assert mutation.trip is not None
-                    from . import trips as trips_mod
-
-                    trip_response = trips_mod.apply_trip(conn, mutation.trip, user)
+                items, lists, trip = handler(conn, mutation, user)
+                applied.extend(items)
+                applied_lists.extend(lists)
+                if trip is not None:
+                    trip_response = trip
             except SyncError as exc:
                 rejected.append(RejectedMutation(index=index, op=mutation.op, detail=exc.detail))
-                print(
-                    f"[push-rejected] index={index} op={mutation.op} {exc.detail}", flush=True
+                logger.warning(
+                    "push-rejected index=%d op=%s detail=%s", index, mutation.op, exc.detail
                 )
             except Exception as exc:  # noqa: BLE001 — reject + log, never kill the batch
                 # Never leak internal exception text (e.g. sqlite constraint
                 # messages) to clients — generic detail only; the repr stays in
-                # the server logs below.
+                # the server logs.
                 rejected.append(
                     RejectedMutation(
                         index=index, op=mutation.op, detail="internal error — see server logs"
                     )
                 )
-                print(f"[push-error] index={index} op={mutation.op} {exc!r}", flush=True)
+                logger.warning(
+                    "push-error index=%d op=%s error=%r", index, mutation.op, exc
+                )
         conn.execute("COMMIT")
     except BaseException:
         conn.execute("ROLLBACK")
@@ -410,19 +482,16 @@ def push(conn: sqlite3.Connection, request: PushRequest, user: AuthUser) -> Push
 
 
 def pull(conn: sqlite3.Connection, request: PullRequest) -> PullResponse:
+    """Watermark delta pull: items/lists with rev > watermark (watermark-0
+    includes ALL lists, tombstoned ones too) plus the newest 1000 history rows.
+    full_snapshot and include_history were retired from the wire — see
+    contracts/api.md; the delta threshold branch is gone and history is always
+    included."""
     watermark = request.watermark
     current = db.current_rev(conn)
-    delta = conn.execute("SELECT COUNT(*) FROM items WHERE rev > ?", (watermark,)).fetchone()[0]
-
-    if delta > PULL_SNAPSHOT_THRESHOLD:
-        # contracts/api.md: delta > 500 rows → full snapshot flag, fresh state
-        rows = conn.execute("SELECT * FROM items ORDER BY rev").fetchall()
-        full_snapshot = True
-    else:
-        rows = conn.execute(
-            "SELECT * FROM items WHERE rev > ? ORDER BY rev", (watermark,)
-        ).fetchall()
-        full_snapshot = False
+    rows = conn.execute(
+        "SELECT * FROM items WHERE rev > ? ORDER BY rev", (watermark,)
+    ).fetchall()
 
     # contracts/api.md v2: watermark-0 snapshot includes ALL lists (tombstoned
     # ones too, so devices can retire their active selection).
@@ -433,16 +502,13 @@ def pull(conn: sqlite3.Connection, request: PullRequest) -> PullResponse:
             "SELECT * FROM lists WHERE rev > ? ORDER BY rev", (watermark,)
         ).fetchall()
 
-    history = []
-    if request.include_history:
-        history = conn.execute(
-            "SELECT * FROM history ORDER BY occurred_at DESC LIMIT 1000"
-        ).fetchall()
+    history = conn.execute(
+        "SELECT * FROM history ORDER BY occurred_at DESC LIMIT 1000"
+    ).fetchall()
 
     return PullResponse(
         watermark=current,
         lists=[_row_to_list(r) for r in list_rows],
         items=[_row_to_item(r) for r in rows],
         history=[_row_to_history(r) for r in history],
-        full_snapshot=full_snapshot,
     )

@@ -26,6 +26,9 @@ JWKS_NEGATIVE_TTL_SECONDS = 60
 class AuthUser:
     subject: str
     name: str | None
+    # exp of the verified claims (unix seconds) — SSE consumers re-check it
+    # per poll tick and close the stream when it passes.
+    exp: int | None = None
 
 
 class JWKSProvider:
@@ -33,16 +36,17 @@ class JWKSProvider:
 
     Hardening: a kid that is still unknown after a refresh is negatively cached
     for `negative_ttl` seconds — repeated requests with that kid are rejected
-    WITHOUT refetching upstream. Known kids stay cached for the normal TTL; a
-    kid rotated out of the JWKS becomes unknown again after its refresh misses.
+    WITHOUT refetching upstream (also covers IdP outages: the failed fetch is
+    not amplified into one upstream attempt per request). Concurrency: the
+    network fetch runs OUTSIDE the lock so verifiers never serialize on the
+    IdP round-trip; results are re-checked and stored under the lock.
 
     Documented failure choice: a JWKS fetch error (unreachable IdP) yields None
     → 401 'unknown signing key' (never a 500): credentials cannot be validated,
-    which is squarely an authentication failure. A known kid is still served
-    stale when the TTL refresh fails.
+    which is squarely an authentication failure. There is no stale-serve: a
+    known kid past its TTL is refreshed like any other key, and a failing
+    refresh fails the request.
     """
-
-    _NEGATIVE_CACHE_MAX = 1024  # bound for attacker-spread kid floods
 
     def __init__(
         self,
@@ -59,59 +63,36 @@ class JWKSProvider:
         self._negative: dict[str | None, float] = {}  # kid → monotonic ts of the failed lookup
         self._lock = threading.Lock()
 
-    def _refresh(self) -> None:
-        document = self._fetcher()
-        self._keys = {k.get("kid"): k for k in document.get("keys", []) if k.get("kid")}
-        self._fetched_at = time.monotonic()
-        self._fetched_once = True
-
-    def _known_key(self, kid: str):
-        return jwt.PyJWK.from_dict(self._keys[kid]).key
-
-    def _prune_negative(self, now: float) -> None:
-        """Drop expired entries and cap the map so kid floods cannot grow it."""
-        for cached_kid, ts in list(self._negative.items()):
-            if (now - ts) >= self._negative_ttl:
-                del self._negative[cached_kid]
-        if len(self._negative) > self._NEGATIVE_CACHE_MAX:
-            freshest = sorted(self._negative.items(), key=lambda kv: kv[1])
-            for cached_kid, _ts in freshest[: len(self._negative) - self._NEGATIVE_CACHE_MAX]:
-                del self._negative[cached_kid]
-
     def get_key(self, kid: str | None):
+        """Resolve a kid to its signing key; None means unknown (→ 401)."""
         with self._lock:
             now = time.monotonic()
-            if kid in self._keys:
-                expired = self._fetched_once and (now - self._fetched_at) >= self._ttl
-                if not expired:
-                    return self._known_key(kid)
-                try:
-                    self._refresh()
-                except Exception:  # noqa: BLE001 — unreachable IdP: serve the stale key
-                    return self._known_key(kid) if kid in self._keys else None
-                if kid in self._keys:
-                    return self._known_key(kid)
-                # The key was rotated out during the TTL refresh → unknown below.
-
-            # Unknown kid: within the negative-cache window, reject WITHOUT refetching.
+            fresh = self._fetched_once and (now - self._fetched_at) < self._ttl
+            if fresh and kid in self._keys:
+                return jwt.PyJWK.from_dict(self._keys[kid]).key
             cached_at = self._negative.get(kid)
             if cached_at is not None and (now - cached_at) < self._negative_ttl:
                 return None
-
-            try:
-                self._refresh()
-            except Exception:  # noqa: BLE001 — unreachable IdP → 401, never 500
-                # Also negatively cache the kid: during an IdP outage the failed
-                # fetch must not amplify into one upstream attempt per request.
-                self._prune_negative(now)
-                self._negative[kid] = now
-                return None
+        # Network fetch OUTSIDE the lock; the re-check below re-enters it.
+        try:
+            document = self._fetcher()
+        except Exception:  # noqa: BLE001 — unreachable IdP → 401, never a 500
+            with self._lock:
+                self._negative[kid] = time.monotonic()
+            return None
+        self._ingest(document)
+        with self._lock:
             if kid in self._keys:
                 self._negative.pop(kid, None)
-                return self._known_key(kid)
-            self._prune_negative(now)
-            self._negative[kid] = now
+                return jwt.PyJWK.from_dict(self._keys[kid]).key
+            self._negative[kid] = time.monotonic()
             return None
+
+    def _ingest(self, document: dict) -> None:
+        with self._lock:
+            self._keys = {k.get("kid"): k for k in document.get("keys", []) if k.get("kid")}
+            self._fetched_at = time.monotonic()
+            self._fetched_once = True
 
 
 def _default_fetcher(jwks_url: str) -> Callable[[], dict]:
@@ -126,6 +107,7 @@ def _default_fetcher(jwks_url: str) -> Callable[[], dict]:
 def create_jwks_provider(
     fetcher: Callable[[], dict] | None = None, jwks_url: str | None = None
 ) -> JWKSProvider:
+    """Build a JWKSProvider from an explicit fetcher or a default httpx fetcher."""
     if fetcher is None:
         if jwks_url is None:
             raise ValueError("either fetcher or jwks_url is required")
@@ -142,6 +124,8 @@ def verify_token(
     issuer: str,
     audience: str,
 ) -> AuthUser:
+    """Validate one Bearer credential (RS256, iss, aud, exp) → AuthUser; 401 on
+    any failure (research.md D7)."""
     if credentials is None or credentials.scheme.lower() != "bearer":
         raise HTTPException(status_code=401, detail="missing bearer token")
     token = credentials.credentials
@@ -168,10 +152,12 @@ def verify_token(
     return AuthUser(
         subject=payload.get("sub") or "",
         name=payload.get("name") or payload.get("preferred_username"),
+        exp=payload.get("exp"),
     )
 
 
 def make_auth_dependency(provider: JWKSProvider, issuer: str, audience: str):
+    """FastAPI Depends factory: resolves the request bearer token via verify_token."""
     def dependency(
         request: Request, credentials: HTTPAuthorizationCredentials | None = Depends(_bearer)
     ) -> AuthUser:

@@ -16,10 +16,10 @@ def push(client, headers, mutations):
     return client.post("/api/v1/sync/push", json={"mutations": mutations}, headers=headers)
 
 
-def pull(client, headers, watermark=0, include_history=False):
+def pull(client, headers, watermark=0):
     resp = client.post(
         "/api/v1/sync/pull",
-        json={"watermark": watermark, "include_history": include_history},
+        json={"watermark": watermark},
         headers=headers,
     )
     assert resp.status_code == 200, resp.text
@@ -279,7 +279,7 @@ def test_duplicates_same_name_across_lists_and_within_one(client, auth):
     applied = r.json()["applied"]["items"]
     assert len(applied) == 3  # one Applied per pushed row, no survivor echo
     assert {a["id"] for a in applied} == {in_default, in_a, in_a2}
-    assert all(a["merged_into"] is None for a in applied)
+    assert all(set(a.keys()) == {"id", "rev", "updated_at"} for a in applied)
 
     rows = items_by_id(pull(client, headers))
     assert rows[in_default]["tombstone"] == 0  # cross-list row untouched
@@ -568,7 +568,10 @@ def test_reorder_lists_invalid_payload_422(client, auth):
         return rejected[0]["detail"]
 
     assert body(reorder_mut([])) == "order: the full list sequence is required"  # empty order
-    assert body(reorder_mut(["not-a-uuid"])) == "order: not a uuid: not-a-uuid"
+    # non-uuid order elements are gated at the wire (pydantic UuidStr) → 422
+    r = push(client, headers, [reorder_mut(["not-a-uuid"])])
+    assert r.status_code == 422, r.text
+    assert "uuid" in r.json()["detail"]
     assert (
         body(reorder_mut([DEFAULT_LIST, DEFAULT_LIST])) == "order: duplicate list ids"
     )

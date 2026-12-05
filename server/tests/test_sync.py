@@ -14,10 +14,10 @@ def push(client, headers, mutations):
     return client.post("/api/v1/sync/push", json={"mutations": mutations}, headers=headers)
 
 
-def pull(client, headers, watermark, include_history=True):
+def pull(client, headers, watermark):
     return client.post(
         "/api/v1/sync/pull",
-        json={"watermark": watermark, "include_history": include_history},
+        json={"watermark": watermark},
         headers=headers,
     )
 
@@ -34,7 +34,7 @@ def item_mut(**overrides):
 
 
 def active_items(client, headers, watermark):
-    resp = pull(client, headers, watermark, include_history=False)
+    resp = pull(client, headers, watermark)
     assert resp.status_code == 200, resp.text
     return resp.json()
 
@@ -49,7 +49,7 @@ def test_quantity_edit_and_note_edit_both_survive(client, auth):
     item_id = str(uuid.uuid4())
     r = push(client, headers, [item_mut(id=item_id, name="koffie", quantity="1x")])
     assert r.status_code == 200
-    assert r.json()["applied"]["items"][0]["merged_into"] is None
+    assert set(r.json()["applied"]["items"][0].keys()) == {"id", "rev", "updated_at"}
 
     # Device B only edits the note; device A only edits the quantity, afterwards.
     note_edit = {"id": item_id, "list_id": DEFAULT_LIST, "note": "the small ones"}
@@ -98,7 +98,7 @@ def test_duplicates_allowed_normalized_name_key(client, auth):
         client, headers, [item_mut(id=first, name="Café au Lait", quantity="2x", note="morgen")]
     )
     assert r.status_code == 200
-    assert r.json()["applied"]["items"][0]["merged_into"] is None
+    assert set(r.json()["applied"]["items"][0].keys()) == {"id", "rev", "updated_at"}
 
     second = str(uuid.uuid4())
     r = push(client, headers, [item_mut(id=second, name="cafe   au lait", note="avond")])
@@ -106,7 +106,7 @@ def test_duplicates_allowed_normalized_name_key(client, auth):
     applied = r.json()["applied"]["items"]
     assert len(applied) == 1  # exactly the pushed row — no survivor echo
     assert applied[0]["id"] == second
-    assert applied[0]["merged_into"] is None
+    assert set(applied[0].keys()) == {"id", "rev", "updated_at"}
 
     data = active_items(client, headers, 0)
     actives = [x for x in data["items"] if x["tombstone"] == 0]
@@ -178,7 +178,6 @@ def test_pull_watermark_incremental(client, auth):
     first = pull(client, headers, 0)
     assert first.status_code == 200
     body = first.json()
-    assert body["full_snapshot"] is False
     watermark = body["watermark"]
     assert watermark >= 1
     assert [x["id"] for x in body["items"]] == [a]
@@ -190,20 +189,20 @@ def test_pull_watermark_incremental(client, auth):
     assert second["watermark"] > watermark
 
 
-def test_pull_full_snapshot_flag_over_500(client, auth):
-    """data-model rev: delta > 500 rows → full snapshot flag."""
+def test_pull_large_delta_returns_all_rows(client, auth):
+    """full_snapshot was retired: a large delta plain-works, all rows returned."""
     headers = auth()
-    batch = [item_mut(name=f"bulk-{i}") for i in range(510)]
+    batch = [item_mut(name=f"bulk-{i}") for i in range(200)]  # wire batch cap
     r = push(client, headers, batch)
     assert r.status_code == 200
     watermark = r.json()["applied"]["items"][0]["rev"] - 1  # watermark below the bulk push
 
-    resp = pull(client, headers, watermark, include_history=False)
+    resp = pull(client, headers, watermark)
     body = resp.json()
     assert resp.status_code == 200
-    assert body["full_snapshot"] is True
-    assert len(body["items"]) == 510
+    assert len(body["items"]) == 200
     assert body["watermark"] >= max(a["rev"] for a in r.json()["applied"]["items"])
+    assert "full_snapshot" not in body
 
 
 def test_server_stamped_timestamps(client, auth):
@@ -221,7 +220,7 @@ def test_server_stamped_timestamps(client, auth):
     # "2026-…+00:00" — UTC
     assert stamped.utcoffset().total_seconds() == 0
 
-    data = pull(client, headers, 0, include_history=True).json()
+    data = pull(client, headers, 0).json()
     assert isinstance(data["history"], list)
 
 
@@ -231,14 +230,14 @@ def test_tombstone_propagates_to_offline_devices(client, auth):
     offline_headers = auth(sub="user-b")
     a = str(uuid.uuid4())
     push(client, headers, [item_mut(id=a, name="wasmiddel")])
-    watermark = pull(client, offline_headers, 0, include_history=False).json()["watermark"]
+    watermark = pull(client, offline_headers, 0).json()["watermark"]
 
     push(
         client,
         headers,
         [{"op": "upsert_item", "item": {"id": a, "list_id": DEFAULT_LIST, "tombstone": True}}],
     )
-    delta = pull(client, offline_headers, watermark, include_history=False).json()
+    delta = pull(client, offline_headers, watermark).json()
     row = find_by_id(delta["items"], a)
     assert row["tombstone"] == 1
 

@@ -33,6 +33,11 @@ def load_dotenv(path: Path | None = None) -> None:
     _load_env_file(path or _ENV_FILE)
 
 
+# Load the gitignored .env exactly ONCE, at module import; get_settings() below
+# stays a plain env reader so tests can monkeypatch os.environ per call.
+load_dotenv()
+
+
 @dataclass(frozen=True)
 class Settings:
     oidc_issuer: str
@@ -46,7 +51,6 @@ class Settings:
 
 
 def get_settings() -> Settings:
-    load_dotenv()
     return Settings(
         oidc_issuer=os.environ.get("OIDC_ISSUER", DEFAULT_ISSUER),
         oidc_audience=os.environ.get("OIDC_AUDIENCE", DEFAULT_AUDIENCE),

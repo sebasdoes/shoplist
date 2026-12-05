@@ -1,4 +1,7 @@
-"""SSE server-push endpoint: auth via ?token=, handshake + 'changed' on rev bump."""
+"""SSE server-push endpoint: auth via ?token=, handshake + 'changed' on rev bump.
+
+Behavior spec: docs/spec.md §1 (sync model) + §7 (diagnostics & auth);
+wire: docs/api.md (GET /api/v1/events)."""
 
 import threading
 import time
@@ -57,3 +60,38 @@ def test_events_streams_handshake_and_changed(client, auth):
     joined = "".join(events)
     assert "connected" in joined
     assert "changed" in joined
+
+
+def test_events_closes_when_token_expires(client, auth):
+    """The exp claim decoded from the verified token gates the stream: a token
+    expiring seconds in closes the connection without emitting 'changed'."""
+    import time as time_mod
+
+    headers = auth(exp=int(time_mod.time()) + 1)
+    token = headers["Authorization"].split()[1]
+    saw = []
+
+    def reader():
+        with client.stream("GET", "/api/v1/events", params={"token": token}) as r:
+            assert r.status_code == 200
+            for text in r.iter_text():
+                saw.append(text)
+
+    t = threading.Thread(target=reader, daemon=True)
+    t.start()
+    t.join(timeout=10)
+    assert not t.is_alive(), "stream did not close at token expiry"
+    joined = "".join(saw)
+    assert "connected" in joined
+    assert "changed" not in joined  # expired long before any change event
+
+
+def test_events_503_over_concurrent_stream_cap(client, auth, monkeypatch):
+    """At the module cap the endpoint answers 503 instead of opening a stream."""
+    import app.main
+
+    headers = auth()
+    token = headers["Authorization"].split()[1]
+    monkeypatch.setattr(app.main, "_sse_active", app.main._SSE_MAX_STREAMS)
+    r = client.get("/api/v1/events", params={"token": token})
+    assert r.status_code == 503, r.text

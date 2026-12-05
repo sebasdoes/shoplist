@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Sequence
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, Field, field_validator, model_validator
 
 MAX_NAME = 200
 MAX_QUANTITY = 50
@@ -16,14 +16,17 @@ MAX_LIST_NAME = 100
 DEFAULT_LIST_ID = "00000000-0000-4000-8000-000000000001"
 
 
-def _uuid_or_none(value: str | None) -> str | None:
-    if value is None:
-        return None
+# Reusable uuid-string annotation: the wire contract types ids, list_ids and
+# order elements as uuids — pydantic rejects anything else with 422.
+def _check_uuid(value: str) -> str:
     try:
         uuid.UUID(value)
     except ValueError:
         raise ValueError("must be a uuid") from None
     return value
+
+
+UuidStr = Annotated[str, AfterValidator(_check_uuid)]
 
 
 class UpsertItem(BaseModel):
@@ -33,28 +36,13 @@ class UpsertItem(BaseModel):
 
     model_config = {"extra": "forbid"}
 
-    id: str
-    list_id: str
+    id: UuidStr
+    list_id: UuidStr
     name: str | None = None
     quantity: str | None = None
     note: str | None = None
     staple: bool | None = None
     tombstone: bool | None = None
-
-    @field_validator("id")
-    @classmethod
-    def _uuid(cls, value: str) -> str:
-        try:
-            uuid.UUID(value)
-        except ValueError:
-            raise ValueError("id must be a uuid") from None
-        return value
-
-    @field_validator("list_id")
-    @classmethod
-    def _list_uuid(cls, value: str) -> str:
-        _uuid_or_none(value)
-        return value
 
     @field_validator("name")
     @classmethod
@@ -89,19 +77,8 @@ class UpsertItem(BaseModel):
 class TripDecision(BaseModel):
     model_config = {"extra": "forbid"}
 
-    item_id: str | None = None
+    item_id: UuidStr | None = None
     outcome: Literal["bought", "kept", "not_bought"]
-
-    @field_validator("item_id")
-    @classmethod
-    def _uuid(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        try:
-            uuid.UUID(value)
-        except ValueError:
-            raise ValueError("item_id must be a uuid") from None
-        return value
 
     @model_validator(mode="after")
     def _bought_needs_item_id(self) -> "TripDecision":
@@ -114,27 +91,9 @@ class TripDecision(BaseModel):
 class TripMutation(BaseModel):
     model_config = {"extra": "forbid"}
 
-    id: str
-    list_id: str  # v2: trips are scoped to one list; cross-list decisions → 400
+    id: UuidStr
+    list_id: UuidStr  # v2: trips are scoped to one list; cross-list decisions → 400
     decisions: list[TripDecision] = Field(default_factory=list)
-
-    @field_validator("id")
-    @classmethod
-    def _uuid(cls, value: str) -> str:
-        if not value:
-            raise ValueError("trip id required")
-        try:
-            uuid.UUID(value)
-        except ValueError:
-            # data-model validation: trip id non-empty uuid format
-            raise ValueError("trip id must be a uuid") from None
-        return value
-
-    @field_validator("list_id")
-    @classmethod
-    def _list_uuid(cls, value: str) -> str:
-        _uuid_or_none(value)
-        return value
 
 
 class ListPayload(BaseModel):
@@ -142,17 +101,8 @@ class ListPayload(BaseModel):
 
     model_config = {"extra": "forbid"}
 
-    id: str
+    id: UuidStr
     name: str
-
-    @field_validator("id")
-    @classmethod
-    def _uuid(cls, value: str) -> str:
-        try:
-            uuid.UUID(value)
-        except ValueError:
-            raise ValueError("list id must be a uuid") from None
-        return value
 
     @field_validator("name")
     @classmethod
@@ -174,15 +124,11 @@ class Mutation(BaseModel):
     item: UpsertItem | None = None
     trip: TripMutation | None = None
     list: ListPayload | None = None
-    list_id: str | None = None
+    list_id: UuidStr | None = None
     # Sequence, NOT `list[...]`: the sibling field named `list` (bound to None)
     # shadows the builtin in this class namespace and breaks pydantic's eval.
-    order: Sequence[str] | None = None
-
-    @field_validator("list_id")
-    @classmethod
-    def _list_uuid(cls, value: str | None) -> str | None:
-        return _uuid_or_none(value)
+    # Elements are uuid-validated (UuidStr) — no op-level re-validation needed.
+    order: Sequence[UuidStr] | None = None
 
     @model_validator(mode="after")
     def _payload_matches_op(self) -> "Mutation":
@@ -204,17 +150,17 @@ class Mutation(BaseModel):
 class PushRequest(BaseModel):
     model_config = {"extra": "forbid"}
 
-    mutations: list[Mutation] = Field(default_factory=list)
+    # Batch cap: pushes larger than 200 mutations are rejected 422 at the wire.
+    mutations: list[Mutation] = Field(default_factory=list, max_length=200)
 
 
 class Applied(BaseModel):
-    """Push echo per applied item row. v1.3.0: merged_into is always None
-    (kept for wire compatibility with older clients — no merge/survivor)."""
+    """Push echo per applied item row: {id, rev, updated_at}. (merged_into was
+    retired from the wire — v1.3.0 has no merge/survivor.)"""
 
     id: str
     rev: int
     updated_at: str
-    merged_into: str | None = None
 
 
 class AppliedList(BaseModel):
@@ -257,16 +203,21 @@ class RejectedMutation(BaseModel):
 
 
 class PushResponse(BaseModel):
+    """applied/trip/rejected. `trip` echoes THE single trip mutation of the
+    batch (a second trip is rejected, 'only one trip per push')."""
+
     applied: AppliedGroup = Field(default_factory=AppliedGroup)
     trip: TripResponse | None = None
     rejected: list[RejectedMutation] = Field(default_factory=list)
 
 
 class PullRequest(BaseModel):
-    model_config = {"extra": "forbid"}
+    """Delta pull by watermark. extra='ignore': the retired include_history
+    flag is dropped without breaking clients that still send it."""
+
+    model_config = {"extra": "ignore"}
 
     watermark: int = Field(default=0, ge=0)
-    include_history: bool = True
 
 
 class ListOut(BaseModel):
@@ -307,11 +258,14 @@ class HistoryOut(BaseModel):
 
 
 class PullResponse(BaseModel):
+    """watermark + lists + items + history (always included — include_history
+    retired). full_snapshot was removed: the client never read it; the delta
+    query always applies (see contracts/api.md)."""
+
     watermark: int
     lists: list[ListOut] = Field(default_factory=list)
     items: list[ItemOut] = Field(default_factory=list)
     history: list[HistoryOut] = Field(default_factory=list)
-    full_snapshot: bool = False
 
 
 def _row_to_item(row: Any) -> ItemOut:

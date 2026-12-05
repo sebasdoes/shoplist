@@ -452,3 +452,46 @@ def test_default_fetcher_failure_returns_none(monkeypatch):
     assert calls["n"] == 1
     assert provider.get_key("kid-a") is None
     assert calls["n"] == 1  # negative cache also covers the default fetcher
+
+
+def test_expired_ttl_with_failing_fetch_is_401(rsa_env, monkeypatch):
+    """No stale-serve: once the cache TTL expires, a known kid is refreshed like
+    any other; when that refresh fails the credentials cannot be validated →
+    the key lookup returns None → HTTP 401 'unknown signing key'."""
+    from fastapi.testclient import TestClient
+
+    from app.auth import create_jwks_provider
+    from app.main import create_app
+
+    key, jwks = rsa_env
+    state = {"up": True}
+
+    def fetcher() -> dict:
+        if not state["up"]:
+            raise httpx.ConnectError("connection refused")
+        return jwks
+
+    provider = create_jwks_provider(fetcher=fetcher)
+    assert provider.get_key("test-kid-1") is not None  # warm cache
+    # age the cache past the TTL
+    provider._fetched_at -= provider._ttl + 1
+    state["up"] = False  # IdP outage during the refresh
+    assert provider.get_key("test-kid-1") is None  # no stale-serve fallback
+
+    # HTTP level: 401, not 500
+    client = TestClient(create_app(oidc_provider=provider))
+    token = jwt.encode(
+        {
+            "sub": "user-a",
+            "iss": "https://sso.example.com",
+            "aud": "abac6ecf-d312-4ed1-a3f8-46e5958a0fe8",
+            "exp": int(time.time()) + 600,
+        },
+        key,
+        algorithm="RS256",
+        headers={"kid": "test-kid-1"},
+    )
+    r = client.post(
+        "/api/v1/sync/pull", json={"watermark": 0}, headers={"Authorization": f"Bearer {token}"}
+    )
+    assert r.status_code == 401, r.text

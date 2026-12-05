@@ -286,3 +286,40 @@ def test_unknown_item_in_decision_rejected(client, auth):
 def test_trip_id_must_be_uuid(client, auth):
     r = push(client, auth(), [trip_mut([], trip_id="not-a-uuid")])
     assert r.status_code == 422
+
+
+def test_only_one_trip_per_batch(client, auth):
+    """A batch may contain AT MOST ONE trip mutation: the first applies (and is
+    echoed via PushResponse.trip), extras land in rejected[] with
+    'only one trip per push'; unrelated mutations still apply."""
+    headers = auth()
+    bought, dropped = seed_items(client, headers, ("koffie", None, None, False),
+                                 ("spruitjes", None, None, False))
+    extra_item = str(uuid.uuid4())
+    r = push(
+        client,
+        headers,
+        [
+            trip_mut([{"item_id": bought, "outcome": "bought"}]),
+            item_mut(id=extra_item, name="pasta"),
+            trip_mut([{"item_id": dropped, "outcome": "not_bought"}]),
+        ],
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    # the item sibling applied
+    assert [a["id"] for a in body["applied"]["items"]] == [extra_item]
+    # the FIRST trip applied and is the single echo
+    assert body["trip"] is not None
+    assert body["trip"]["duplicate"] is False
+    # the second trip is rejected with the one-trip detail
+    assert len(body["rejected"]) == 1
+    assert body["rejected"][0]["index"] == 2
+    assert body["rejected"][0]["op"] == "trip"
+    assert body["rejected"][0]["detail"] == "only one trip per push"
+    # effects: first trip applied, second trip's decision never happened
+    rows = {x["id"]: x for x in pull_all(client, headers)["items"]}
+    assert rows[bought]["status"] == "completed"
+    assert rows[dropped]["status"] == "active"
+    outcomes = sorted(h["outcome"] for h in history(client, headers))
+    assert outcomes == ["bought"]

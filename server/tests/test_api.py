@@ -52,19 +52,18 @@ def test_push_happy_path_and_applied_shape(client, auth):
     assert entry["id"] == item_id
     assert isinstance(entry["rev"], int)
     assert isinstance(entry["updated_at"], str)
-    assert entry["merged_into"] is None
+    assert set(entry.keys()) == {"id", "rev", "updated_at"}  # merged_into retired
     assert body["trip"] is None
 
 
 def test_pull_response_shape(client, auth):
     headers = auth()
     push(client, headers, [item_mut(name="melk", quantity="1lx")])
-    resp = client.post(
-        "/api/v1/sync/pull", json={"watermark": 0, "include_history": True}, headers=headers
-    )
+    resp = client.post("/api/v1/sync/pull", json={"watermark": 0}, headers=headers)
     assert resp.status_code == 200
     body = resp.json()
-    assert {"watermark", "items", "history", "full_snapshot"} <= set(body.keys())
+    assert {"watermark", "items", "history"} <= set(body.keys())
+    assert "full_snapshot" not in body  # retired from the wire
     item_fields = {
         "id",
         "list_id",
@@ -85,9 +84,9 @@ def test_pull_response_shape(client, auth):
     assert body["items"][0]["tombstone"] is False or body["items"][0]["tombstone"] == 0
 
 
-def test_push_merged_into_always_none(client, auth):
+def test_push_duplicate_name_no_merge_both_rows_live(client, auth):
     """Constitution v1.3.0: pushes never fold onto a survivor — one Applied (the
-    pushed row), merged_into always None, both same-name rows stay live."""
+    pushed row), same-normalized names coexist as two live rows."""
     headers = auth()
     survivor = str(uuid.uuid4())
     push(client, headers, [item_mut(id=survivor, name="koffie")])
@@ -97,11 +96,9 @@ def test_push_merged_into_always_none(client, auth):
     applied = resp.json()["applied"]["items"]
     assert len(applied) == 1
     assert applied[0]["id"] == dupe
-    assert applied[0]["merged_into"] is None
+    assert set(applied[0].keys()) == {"id", "rev", "updated_at"}
 
-    resp = client.post(
-        "/api/v1/sync/pull", json={"watermark": 0, "include_history": False}, headers=headers
-    )
+    resp = client.post("/api/v1/sync/pull", json={"watermark": 0}, headers=headers)
     rows = {x["id"]: x for x in resp.json()["items"]}
     assert rows[survivor]["tombstone"] == 0  # the existing row is untouched
     assert rows[dupe]["tombstone"] == 0  # and the duplicate stays live
@@ -190,9 +187,7 @@ def test_pull_watermark0_snapshot_includes_all_lists(client, auth):
     r = push(client, headers, [{"op": "delete_list", "list_id": LIST_A}])
     assert r.status_code == 200
 
-    body = client.post(
-        "/api/v1/sync/pull", json={"watermark": 0, "include_history": False}, headers=headers
-    ).json()
+    body = client.post("/api/v1/sync/pull", json={"watermark": 0}, headers=headers).json()
     assert "lists" in body
     lists = {x["id"]: x for x in body["lists"]}
     assert set(lists) == {"00000000-0000-4000-8000-000000000001", LIST_A}
@@ -207,11 +202,11 @@ def test_pull_delta_lists_via_watermark(client, auth):
     """A list applied after the watermark arrives in the delta pull."""
     headers = auth()
     first_wm = client.post(
-        "/api/v1/sync/pull", json={"watermark": 0, "include_history": False}, headers=headers
+        "/api/v1/sync/pull", json={"watermark": 0}, headers=headers
     ).json()["watermark"]
     push(client, headers, [{"op": "create_list", "list": {"id": LIST_A, "name": "A"}}])
     body = client.post(
-        "/api/v1/sync/pull", json={"watermark": first_wm, "include_history": False}, headers=headers
+        "/api/v1/sync/pull", json={"watermark": first_wm}, headers=headers
     ).json()
     assert [x["id"] for x in body["lists"]] == [LIST_A]
     assert body["lists"][0]["name"] == "A"
@@ -264,3 +259,16 @@ def test_push_mixed_batch_applied_sections(client, auth):
     assert [a["id"] for a in applied["lists"]] == [LIST_A]
     assert applied["lists"][0]["name"] == "A"
     assert applied["lists"][0]["tombstone"] is False
+
+
+def test_push_batch_cap_200_ok_201_rejected_422(client, auth):
+    """Pydantic caps PushRequest.mutations at 200: the boundary batch applies;
+    one more mutation is rejected 422 at the wire."""
+    headers = auth()
+    r = push(client, headers, [item_mut(name=f"bulk-{i}") for i in range(200)])
+    assert r.status_code == 200, r.text
+    assert len(r.json()["applied"]["items"]) == 200
+
+    r = push(client, headers, [item_mut(name=f"over-{i}") for i in range(201)])
+    assert r.status_code == 422, r.text
+    assert "detail" in r.json()

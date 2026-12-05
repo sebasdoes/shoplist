@@ -4,11 +4,19 @@ from __future__ import annotations
 
 import sqlite3
 
-from fastapi import HTTPException
-
 from .models import HistoryOut, _row_to_history
 
 HISTORY_LIMIT = 1000
+
+
+class HistoryError(Exception):
+    """Domain error for history endpoints; translated by main.py into a 404
+    ({\"detail\": ...}), matching the sync.py SyncError pattern."""
+
+    def __init__(self, detail: str, status_code: int = 404):
+        super().__init__(detail)
+        self.detail = detail
+        self.status_code = status_code
 
 
 def history_list(conn: sqlite3.Connection) -> list[HistoryOut]:
@@ -21,7 +29,8 @@ def history_list(conn: sqlite3.Connection) -> list[HistoryOut]:
 
 
 def history_delete(conn: sqlite3.Connection, history_id: str) -> None:
-    """DELETE /api/v1/history/{id} → 204 hard delete; no tombstone (Constitution I exception)."""
+    """DELETE /api/v1/history/{id} → 204 hard delete; no tombstone
+    (Constitution I exception). Raises HistoryError (→ 404) when unknown."""
     cursor = conn.execute("DELETE FROM history WHERE id = ?", (history_id,))
     if cursor.rowcount == 0:
-        raise HTTPException(status_code=404, detail="history entry not found")
+        raise HistoryError("history entry not found")

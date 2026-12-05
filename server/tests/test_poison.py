@@ -51,7 +51,7 @@ def test_poison_upsert_rejected_but_batch_applies(client, auth):
     survivor = client.post(
         "/api/v1/sync/pull",
         headers=headers,
-        json={"watermark": 0, "include_history": True},
+        json={"watermark": 0},
     ).json()
     names = [x["name"] for x in survivor["items"] if not x["tombstone"]]
     assert "survivor" in names
@@ -100,7 +100,7 @@ def test_poison_trip_rejected_batch_still_applies(client, auth):
     survivor = client.post(
         "/api/v1/sync/pull",
         headers=headers,
-        json={"watermark": 0, "include_history": True},
+        json={"watermark": 0},
     ).json()
     names = [x["name"] for x in survivor["items"] if not x["tombstone"] and x["name"] == "melk"]
     assert names == ["melk"]

@@ -23,7 +23,7 @@ def push(client, headers, mutations):
 
 def pull(client, headers, watermark=0):
     resp = client.post(
-        "/api/v1/sync/pull", json={"watermark": watermark, "include_history": False},
+        "/api/v1/sync/pull", json={"watermark": watermark},
         headers=headers,
     )
     assert resp.status_code == 200, resp.text
@@ -95,12 +95,11 @@ def test_reorder_items_sets_sequential_orders_and_bumps_revs(client, auth):
     r = push(client, headers, [reorder_mut(DEFAULT_LIST, [a, b, c])])
     assert r.status_code == 200, r.text
 
-    # echo echoes them in applied.items, shape {id, rev, updated_at, merged_into}
+    # echo echoes them in applied.items, shape {id, rev, updated_at}
     applied = r.json()["applied"]["items"]
     assert [x["id"] for x in applied] == [a, b, c]
     for entry in applied:
-        assert set(entry.keys()) == {"id", "rev", "updated_at", "merged_into"}
-        assert entry["merged_into"] is None
+        assert set(entry.keys()) == {"id", "rev", "updated_at"}
         assert entry["rev"] > before[entry["id"]]["rev"]
         assert isinstance(entry["updated_at"], str)
 
@@ -293,7 +292,10 @@ def test_reorder_items_invalid_payload_422(client, auth):
     assert (
         body(reorder_mut(DEFAULT_LIST, [])) == "order: the active item sequence is required"
     )  # empty
-    assert body(reorder_mut(DEFAULT_LIST, ["not-a-uuid"])) == "order: not a uuid: not-a-uuid"
+    # non-uuid order elements are gated at the wire (pydantic UuidStr) → 422
+    r = push(client, headers, [reorder_mut(DEFAULT_LIST, ["not-a-uuid"])])
+    assert r.status_code == 422, r.text
+    assert "uuid" in r.json()["detail"]
     assert body(reorder_mut(DEFAULT_LIST, [a, a, b])) == "order: duplicate item ids"
 
 
@@ -385,7 +387,7 @@ def test_existing_upserts_keep_position(client, auth):
     dupe = str(uuid.uuid4())
     r = push(client, headers, [item_mut(id=dupe, name="BROOD")])
     assert r.status_code == 200
-    assert r.json()["applied"]["items"][0]["merged_into"] is None
+    assert set(r.json()["applied"]["items"][0].keys()) == {"id", "rev", "updated_at"}
     rows = items_by_id(client, headers)
     assert rows[b]["sort_order"] == before[b]["sort_order"]
     assert rows[b]["rev"] == after_edit[b]["rev"]  # existing row untouched by the dupe push

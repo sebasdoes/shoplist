@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 import sqlite3
 import threading
@@ -13,20 +14,24 @@ from typing import Iterator
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials
+from starlette.concurrency import run_in_threadpool
 
 from . import db, sync
 from .auth import AuthUser, create_jwks_provider, make_auth_dependency, verify_token
 from .config import Settings, get_settings
-from .history import history_delete, history_list
+from .history import HistoryError, history_delete, history_list
 from .models import PullRequest, PullResponse, PushRequest, PushResponse
 from .sync import SyncError
 
+logger = logging.getLogger("shoplist")
+
 # --- /api/v1/log beacon hardening (unauthenticated client diagnostics) ---
 CLIENT_LOG_MAX_CHARS = 500
-CLIENT_LOG_RATE_LIMIT_PER_MIN = 30  # token-bucket capacity, per client IP
-_CLIENT_LOG_REFILL_PER_SEC = CLIENT_LOG_RATE_LIMIT_PER_MIN / 60.0
+CLIENT_LOG_RATE_LIMIT_PER_MIN = 30  # fixed-window requests per 60 s, per client IP
+CLIENT_LOG_WINDOW_SECONDS = 60.0
+CLIENT_LOG_MAX_BODY_BYTES = 4096  # Content-Length above this → 413, before parsing
 # C0/C1 control chars (includes \n, \r, NUL, ESC, U+0085 NEL): neutralized before
-# printing so a client cannot forge log lines (log-forging).
+# logging so a client cannot forge log lines (log-forging).
 _CLIENT_LOG_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
@@ -34,6 +39,48 @@ def sanitize_client_log(msg: str) -> str:
     """Neutralize control characters/newlines and clamp the message length."""
     cleaned = _CLIENT_LOG_CONTROL_CHARS.sub(" ", msg)
     return cleaned[:CLIENT_LOG_MAX_CHARS]
+
+
+# --- SSE concurrency cap (module-level so every app instance shares it) ---
+_SSE_MAX_STREAMS = 10
+_sse_active = 0
+_sse_lock = threading.Lock()
+
+
+def _client_ip(request: Request) -> str:
+    """Best-effort client identity for rate limiting: X-Forwarded-For's first
+    entry (Caddy sets it) when present, else the direct peer address."""
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+# Fixed-window counter per client IP: ip -> [window_start (monotonic), count].
+# Replaced the token bucket: simpler, no drift, and stale windows are pruned
+# on write at most once per minute.
+_log_windows: dict[str, list[float]] = {}
+_log_lock = threading.Lock()
+_last_window_prune: list[float] = [0.0]
+
+
+def allow_client_log(ip: str) -> bool:
+    """Fixed-window rate limit: ≤30 beacon writes per 60 s window per client IP
+    → False means 429. Stale windows are pruned on write, at most once per
+    window length."""
+    now = time.monotonic()
+    with _log_lock:
+        if now - _last_window_prune[0] >= CLIENT_LOG_WINDOW_SECONDS:
+            _last_window_prune[0] = now
+            for stale_ip, (start, _count) in list(_log_windows.items()):
+                if now - start >= CLIENT_LOG_WINDOW_SECONDS:
+                    del _log_windows[stale_ip]
+        entry = _log_windows.get(ip)
+        if entry is None or now - entry[0] >= CLIENT_LOG_WINDOW_SECONDS:
+            entry = [now, 0]
+            _log_windows[ip] = entry
+        entry[1] += 1
+        return entry[1] <= CLIENT_LOG_RATE_LIMIT_PER_MIN
 
 
 def create_app(
@@ -53,6 +100,7 @@ def create_app(
     api = APIRouter(prefix="/api/v1")
 
     def get_conn() -> Iterator[sqlite3.Connection]:
+        """Request-scoped SQLite connection (connect() runs migrate())."""
         conn = db.connect(app.state.db_path)
         try:
             yield conn
@@ -91,7 +139,10 @@ def create_app(
         conn: sqlite3.Connection = Depends(get_conn),
         user: AuthUser = Depends(auth_dep),
     ):
-        history_delete(conn, history_id)  # raises 404 when unknown (FR-011 hard delete)
+        try:
+            history_delete(conn, history_id)  # FR-011 hard delete
+        except HistoryError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
 
     app.include_router(api)
 
@@ -99,6 +150,7 @@ def create_app(
 
     @app.exception_handler(RequestValidationError)
     async def validation_handler(request, exc: RequestValidationError):
+        """Flatten pydantic errors into the {\"detail\": \"...\"} error contract."""
         # contracts/api.md: errors are {"detail": "<string>"}
         parts = []
         for error in exc.errors():
@@ -107,8 +159,14 @@ def create_app(
             parts.append(f"{loc}: {msg}" if loc else msg)
         return JSONResponse(status_code=422, content={"detail": "; ".join(parts)})
 
+    @app.exception_handler(db.SchemaTooOldError)
+    async def schema_too_old_handler(request, exc: db.SchemaTooOldError):
+        # Same message the migration gate raises: restore from backup.
+        return JSONResponse(status_code=500, content={"detail": str(exc)})
+
     @app.get("/health")
     def health() -> dict:
+        """Unauthenticated liveness probe."""
         return {"ok": True}
 
     @app.get("/api/v1/config")
@@ -117,44 +175,30 @@ def create_app(
         issuer/audience at runtime (public repo never bakes real URLs)."""
         return {"issuer": settings.oidc_issuer, "audience": settings.oidc_audience}
 
-    # In-process token bucket per client IP for the unauthenticated beacon.
-    log_buckets: dict[str, list[float]] = {}  # ip -> [tokens, last_refill (monotonic)]
-    log_lock = threading.Lock()
-
-    def allow_client_log(ip: str) -> bool:
-        """Coarse rate limit: ~30 requests/min per client IP → False means 429."""
-        now = time.monotonic()
-        with log_lock:
-            entry = log_buckets.get(ip)
-            if entry is None:
-                # First request fills the bucket and consumes immediately:
-                # exactly `capacity` requests pass per window.
-                log_buckets[ip] = [float(CLIENT_LOG_RATE_LIMIT_PER_MIN) - 1.0, now]
-                return True
-            tokens, last = entry
-            tokens = min(
-                float(CLIENT_LOG_RATE_LIMIT_PER_MIN),
-                tokens + (now - last) * _CLIENT_LOG_REFILL_PER_SEC,
-            )
-            if tokens >= 1.0:
-                entry[0], entry[1] = tokens - 1.0, now
-                return True
-            entry[0], entry[1] = tokens, now
-            return False
-
     @app.post("/api/v1/log")
-    def client_log(request: Request, body: dict):
-        """Diagnostic beacon: browser-side errors land in the server log.
-        Unauthenticated like /config; stores nothing, prints one truncated line.
-        Hardened: JSON body only (a non-JSON body → 422 via the validation
-        handler), msg clamped to 500 chars, control chars/newlines neutralized
-        (log-forging), and a per-IP ~30 req/min token bucket answering a bare
-        429. The response shape is unchanged: {"ok": true}."""
-        ip = request.client.host if request.client else "unknown"
+    async def client_log(request: Request):
+        """Diagnostic beacon: browser-side errors land in the server log (DEBUG
+        level — prod INFO silences them). Unauthenticated like /config; stores
+        nothing. Hardened: oversize bodies (Content-Length > 4096) are rejected
+        413 before parsing; JSON body only (else 422 detail); msg clamped to 500
+        chars with control chars/newlines neutralized (log-forging); a fixed
+        60 s window of ≤30 writes per client IP answers 429 + Retry-After: 60.
+        Response shape unchanged: {\"ok\": true}."""
+        ip = _client_ip(request)
+        content_length = request.headers.get("content-length")
+        if content_length is not None and content_length.isdigit():
+            if int(content_length) > CLIENT_LOG_MAX_BODY_BYTES:
+                return Response(status_code=413)
         if not allow_client_log(ip):
-            return Response(status_code=429)  # 429 silently — no body
+            return Response(status_code=429, headers={"Retry-After": "60"})
+        try:
+            body = await request.json()
+        except ValueError:
+            return JSONResponse(status_code=422, content={"detail": "body must be a JSON object"})
+        if not isinstance(body, dict):
+            return JSONResponse(status_code=422, content={"detail": "body must be a JSON object"})
         msg = sanitize_client_log(str(body.get("msg") or "empty"))
-        print(f"[client-log] {msg}", flush=True)
+        logger.debug("[client-log] %s", msg)
         return {"ok": True}
 
     @app.get("/api/v1/events")
@@ -162,16 +206,28 @@ def create_app(
         """Server push (SSE): fires 'changed' whenever any revision advances, so
         the other device's open PWA pulls within ~0.5 s instead of polling.
         EventSource cannot set headers, so the JWT arrives via ?token= (same
-        validation as the bearer path). No DATA flows here — a changed event
-        only says 'pull now'; /sync/pull still enforces auth."""
-        verify_token(
+        validation as the bearer path, run off the event loop in a threadpool
+        because the JWKS fetch is a synchronous network call). Hardened: the
+        token exp is re-checked each poll tick and the stream closes when it
+        expires; concurrent streams are capped (_SSE_MAX_STREAMS, 503 above).
+        No DATA flows here — a changed event only says 'pull now'; /sync/pull
+        still enforces auth."""
+        global _sse_active
+        user = await run_in_threadpool(
+            verify_token,
             HTTPAuthorizationCredentials(scheme="Bearer", credentials=token),
             provider,
             settings.oidc_issuer,
             settings.oidc_audience,
         )
+        exp = user.exp
+        with _sse_lock:
+            if _sse_active >= _SSE_MAX_STREAMS:
+                raise HTTPException(status_code=503, detail="too many concurrent streams")
+            _sse_active += 1
 
         async def stream():
+            global _sse_active
             conn = db.connect(app.state.db_path)
             try:
                 last = db.current_rev(conn)
@@ -179,6 +235,8 @@ def create_app(
                 idle_ticks = 0
                 while True:
                     await asyncio.sleep(0.5)
+                    if exp is not None and time.time() >= exp:
+                        return  # token expired: close the stream (re-auth → reopen)
                     rev = db.current_rev(conn)
                     if rev != last:
                         last = rev
@@ -191,6 +249,8 @@ def create_app(
                             yield ": keep-alive\n\n"
             finally:
                 conn.close()
+                with _sse_lock:
+                    _sse_active -= 1
 
         return StreamingResponse(
             stream(),
@@ -204,6 +264,8 @@ def create_app(
 
         @app.get("/{full_path:path}", include_in_schema=False)
         def spa(full_path: str):
+            """Serve real files under the bundle root; everything else falls
+            back to index.html (client routing)."""
             # SingleFileResponse fallback to index.html; /api routes and /health take precedence
             candidate = (root / full_path).resolve()
             if full_path and candidate.is_file() and root.resolve() in candidate.parents:
