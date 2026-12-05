@@ -92,6 +92,7 @@ def test_client_log_window_resets(client):
 def test_client_log_prunes_stale_windows(client):
     """Stale windows are pruned on write, at most once per window length."""
     now = time.monotonic()
+    app.main._last_window_prune[0] = 0.0  # force the once-per-window sweep
     stale = ["stale-1", "stale-2", "stale-3"]
     for ip in stale:
         app.main._log_windows[ip] = [now - app.main.CLIENT_LOG_WINDOW_SECONDS - 1, 30]
