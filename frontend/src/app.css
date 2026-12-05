@@ -260,3 +260,23 @@ button.brand-logo {
   padding: 0.45rem 0.9rem;
   font-size: 0.9rem;
 }
+
+/* feature-009: the lifted drag ghost. GLOBAL stylesheet on purpose — the
+   ghost is created via classList.add at runtime (never in component markup),
+   and Svelte prunes scoped rules it can't match against the template
+   ('unused CSS selector'), which left the clone as plain static flow content
+   rendering below the app. */
+.item-row.drag-ghost {
+  position: fixed;
+  z-index: 60;
+  margin: 0;
+  pointer-events: none;
+  opacity: 0.85;
+  transform: translateX(14px);
+  border-color: var(--brand);
+  box-shadow:
+    0 10px 30px rgb(0 0 0 / 0.45),
+    0 2px 6px rgb(0 0 0 / 0.3);
+  user-select: none;
+  -webkit-user-select: none;
+}

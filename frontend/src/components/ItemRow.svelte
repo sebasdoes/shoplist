@@ -46,6 +46,7 @@
   class="item-row"
   class:ticked={item.ticked}
   class:dragging={dragging}
+  class:longpress-drag={longPressDrag}
   data-id={item.id}
   data-unticked={!item.ticked}
 >
@@ -162,18 +163,6 @@
   .item-row.dragging > * {
     visibility: hidden;
   }
-  .item-row.drag-ghost {
-    position: fixed;
-    z-index: 60;
-    margin: 0;
-    pointer-events: none;
-    opacity: 0.85;
-    transform: translateX(14px);
-    border-color: var(--brand);
-    box-shadow:
-      0 10px 30px rgb(0 0 0 / 0.45),
-      0 2px 6px rgb(0 0 0 / 0.3);
-  }
   .tick {
     /* Polished custom checkbox: dark surface, brand fill + check when ticked
        (the UA default rendered a jarring white box unchecked on dark). */
@@ -209,6 +198,7 @@
     background: var(--brand-ink);
     clip-path: polygon(14% 44%, 0 65%, 50% 100%, 100% 16%, 80% 3%, 46% 63%);
   }
+  .item-row.longpress-drag,
   .item-main.longpress-drag {
     /* never let a drag-pending touch scroll the page or select text */
     user-select: none;
