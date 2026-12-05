@@ -92,7 +92,7 @@ export function animateRowShifts(
   container: HTMLElement,
   before: Map<string, number>,
   excludeId: string | null,
-  durationMs = 150,
+  durationMs = 180,
 ): void {
   container
     .querySelectorAll<HTMLElement>('li[data-unticked="true"]')
@@ -101,8 +101,15 @@ export function animateRowShifts(
       if (old === undefined || el.dataset.id === excludeId) return;
       const delta = old - el.getBoundingClientRect().top;
       if (Math.abs(delta) < 1) return;
+      // slight overshoot at the tail end — rows 'settle' into the pushed-open
+      // gap instead of stopping dead, matching the picked row's spring back
       el.animate(
-        [{ transform: `translateY(${delta}px)` }, { transform: 'translateY(0)' }],
+        [
+          { transform: `translateY(${delta}px)` },
+          { transform: 'translateY(0)', offset: 0.85 },
+          { transform: 'translateY(-2px)', offset: 0.95 },
+          { transform: 'translateY(0)' },
+        ],
         { duration: durationMs, easing: 'ease-out' },
       );
     });

@@ -113,6 +113,13 @@
     padding: 0.8rem 0.9rem;
     margin-bottom: 0.6rem;
     border: 1px solid var(--line);
+    /* pickup/drop transitions: the lift and the settle-back are animated here;
+       the push-aside of OTHER rows uses FLIP (Web Animations) in drag.ts */
+    transition:
+      transform 180ms cubic-bezier(0.2, 0.8, 0.25, 1),
+      box-shadow 180ms ease,
+      opacity 140ms ease,
+      border-color 180ms ease;
   }
   /* feature-004 — the drag handle lives LEFT of the checkbox. */
   .drag-handle {
@@ -142,11 +149,15 @@
   .item-row.dragging {
     position: relative;
     z-index: 2;
-    /* feature-008: picked-up rows read as 'held' — translucent, lifted */
-    opacity: 0.55;
-    transform: scale(1.03);
+    /* feature-008 polish: float — shifted right for an open left edge, scaled
+       up, translucent, strongly elevated. The settle-back on drop rides the
+       base transition above. */
+    opacity: 0.7;
+    transform: translateX(14px) scale(1.05);
     border-color: var(--brand);
-    box-shadow: 0 6px 18px rgb(0 0 0 / 0.4);
+    box-shadow:
+      0 10px 30px rgb(0 0 0 / 0.45),
+      0 2px 6px rgb(0 0 0 / 0.3);
   }
   .tick {
     /* Polished custom checkbox: dark surface, brand fill + check when ticked
