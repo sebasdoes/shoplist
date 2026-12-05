@@ -1,6 +1,8 @@
 // T010 — IndexedDB per data-model.md client sync_state.
-// Stores: items, history, outbox (mutations or trip events with client uuids),
+// Stores: items, history, outbox (mutations with client uuids),
 // state (watermark, tokens, pending flags).
+// Wave-2 (schema v3): never-queried indexes retired (v3 upgrade deleteIndex's
+// them); per-store CRUD via one typed factory instead of ~25 wrappers.
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
 import type { WireItemMutation, WireTrip, WireCreateList, WireOutcome } from './wire-types';
 import { logBreadcrumb } from './log';
@@ -23,20 +25,16 @@ export interface Item {
   /** Owning list (schema v2). Required for every push mutation. */
   list_id: string;
   /** feature-004 (schema v4): display order for the list's active queue,
-   * lower renders first. Server-assigned sequential on reorder; new items
-   * get min−1 (top insert). Rides the row — no structural IDB change; rows
-   * without it (pre-v4 local values / older server rows) read as 0. */
+   * lower renders first. Server-assigned on reorder; new items get min−1.
+   * Rides the row — no structural IDB change; missing values read as 0. */
   sort_order: number;
   // Local-only conveniences (never sent to the server):
   ticked: boolean;
   ticked_at: string | null;
-  local_created_at: string; // client ordering only, not a conflict source
+  local_created_at: string;
 }
 
-/** T006 — lists store (schema v2), mirroring the server `lists` table.
- * feature-003: rows gain `sort_order` (schema v3; household-wide display
- * order, lower renders first). No structural IndexedDB change is needed —
- * the field rides the row; missing (pre-v3 local) values read as 0. */
+/** T006 — lists store (schema v2), mirroring the server `lists` table. */
 export interface List {
   id: string;
   name: string; // trimmed, ≤100 chars, NOT unique
@@ -64,102 +62,56 @@ export interface HistoryEntry {
 }
 
 export type TripOutcome = WireOutcome;
-
 export interface TripDecision {
   item_id: string;
   outcome: TripOutcome;
 }
-
 /** Shared with api.ts via wire-types.ts. */
 export type PushTrip = WireTrip;
-
-/** Shared with api.ts (api.PushItemMutation) via wire-types.ts. */
 export type OutboxItemMutation = WireItemMutation;
-
 export type CreateListPayload = WireCreateList;
 
+interface OutboxCommon {
+  ts: string;
+  seq?: number;
+}
+
 export type OutboxEntry =
-  | {
-      op: 'upsert_item';
-      item: OutboxItemMutation;
-      /** which fields this mutation changes — used for per-field conflict merge (research D2) */
-      fields: string[];
-      ts: string;
-      seq?: number;
-    }
-  | {
-      op: 'trip';
-      trip: PushTrip;
-      ts: string;
-      seq?: number;
-    }
+  | ({ op: 'upsert_item'; item: OutboxItemMutation; fields: string[] } & OutboxCommon) // research D2
+  | ({ op: 'trip'; trip: PushTrip } & OutboxCommon)
   // T011 — list ops ride the SAME outbox (FR-022)
-  | {
-      op: 'create_list';
-      list: CreateListPayload;
-      ts: string;
-      seq?: number;
-    }
-  | {
-      op: 'delete_list';
-      list_id: string;
-      ts: string;
-      seq?: number;
-    }
+  | ({ op: 'create_list'; list: CreateListPayload } & OutboxCommon)
+  | ({ op: 'delete_list'; list_id: string } & OutboxCommon)
   // feature-003 — full household-wide ordering, one op (schema v3)
-  | {
-      op: 'reorder_lists';
-      order: string[]; // every live list id, new sequence
-      ts: string;
-      seq?: number;
-    }
-  // feature-004 — reorder a list's ACTIVE unticked queue, one op (schema v4).
-  // FLAT wire shape: { list_id, order: [item ids] } — order is a COMPLETE
-  // unticked active set of that list; ticked rows keep their sort_order.
-  | {
-      op: 'reorder_items';
-      list_id: string;
-      order: string[];
-      ts: string;
-      seq?: number;
-    };
+  | ({ op: 'reorder_lists'; order: string[] } & OutboxCommon)
+  // feature-004 — FLAT wire shape: order is a COMPLETE unticked active set;
+  // ticked rows keep their sort_order.
+  | ({ op: 'reorder_items'; list_id: string; order: string[] } & OutboxCommon);
 
 export type OutboxStored = OutboxEntry & { seq: number };
 
 interface ShoplistDB extends DBSchema {
-  items: {
-    key: string;
-    value: Item;
-    indexes: { by_rev: number; by_status: string };
-  };
-  history: {
-    key: string;
-    value: HistoryEntry;
-    indexes: { by_occurred_at: string; by_rev: number };
-  };
-  lists: {
-    key: string;
-    value: List;
-  };
-  outbox: {
-    key: number; // auto-increment seq == queue order
-    value: OutboxStored;
-  };
-  state: {
-    key: string;
-    value: unknown;
-  };
+  items: { key: string; value: Item };
+  history: { key: string; value: HistoryEntry };
+  lists: { key: string; value: List };
+  outbox: { key: number; value: OutboxStored }; // auto-increment seq == queue order
+  state: { key: string; value: unknown };
 }
 
 const DB_NAME = 'shoplist';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
+/** Retired in schema v3 — no consumer ever queried them. */
+const RETIRED_INDEXES: { store: 'items' | 'history'; name: string }[] = [
+  { store: 'items', name: 'by_rev' },
+  { store: 'items', name: 'by_status' },
+  { store: 'history', name: 'by_occurred_at' },
+  { store: 'history', name: 'by_rev' },
+];
 
 let dbp: Promise<IDBPDatabase<ShoplistDB>> | null = null;
 
 /** A4 — one delayed retry after a failed open (e.g. a transiently blocked
- * upgrade while another tab holds an old connection). Without this a single
- * failed open bricks the whole session; the retry re-arms `dbp` so later
- * operations connect on their own. */
+ * upgrade); re-arms `dbp` so later operations connect on their own. */
 let retryPending = false;
 const DB_RETRY_MS = 1000;
 
@@ -167,44 +119,37 @@ function openShoplistDb(): Promise<IDBPDatabase<ShoplistDB>> {
   return openDB<ShoplistDB>(DB_NAME, DB_VERSION, {
     upgrade(db, oldVersion, _newVersion, tx) {
       if (oldVersion < 1) {
-        const items = db.createObjectStore('items', { keyPath: 'id' });
-        items.createIndex('by_rev', 'rev');
-        items.createIndex('by_status', 'status');
-
-        const history = db.createObjectStore('history', { keyPath: 'id' });
-        history.createIndex('by_occurred_at', 'occurred_at');
-        history.createIndex('by_rev', 'rev');
-
+        db.createObjectStore('items', { keyPath: 'id' });
+        db.createObjectStore('history', { keyPath: 'id' });
         db.createObjectStore('outbox', { keyPath: 'seq', autoIncrement: true });
         db.createObjectStore('state');
       }
-      // T006 — v1→v2: add the `lists` store. Existing local DBs only hold
-      // mirrored subsets (single-list server), so the migration drops the
-      // item/history mirrors and resets `state` to clear the watermark,
-      // forcing a full watermark-0 snapshot (lists included). The OUTBOX is
-      // deliberately NOT cleared: queued FR-022 mutations must survive every
-      // upgrade, and the reset watermark pull leaves locally-pending (outbox-
-      // queued) edits intact anyway (per-field overlay in pullChanges).
-      // A7 — `state` is no longer wiped wholesale: ONLY the watermark keys are
-      // deleted, so an in-flight OIDC session (`session`) and queued history
-      // X-deletes (`pending_history_deletes`) survive the upgrade. The
-      // createObjectStore call is guarded so a future DB_VERSION bump
-      // (oldVersion ≥ 2, `lists` already present) cannot crash with
-      // ConstraintError on the existing store.
+      // T006 — v1→v2: add `lists` (guarded: a later bump must not ConstraintError).
+      // Existing DBs only hold mirrored subsets, so item/history mirrors are
+      // cleared and the watermark keys reset → full watermark-0 snapshot,
+      // forcing one (lists included). The OUTBOX is NOT cleared — queued
+      // FR-022 mutations survive every upgrade (per-field overlay in
+      // pullChanges leaves locally-pending edits intact).
+      // A7 — state is NOT wiped wholesale: 'session' and
+      // 'pending_history_deletes' are preserved across the upgrade.
       if (!db.objectStoreNames.contains('lists')) {
         db.createObjectStore('lists', { keyPath: 'id' });
       }
-      // exactly the v1→v2 bump: later upgrades manage their own migration
       if (oldVersion >= 1 && oldVersion < 2) {
         tx.objectStore('items').clear();
         tx.objectStore('history').clear();
-        // outbox intentionally NOT cleared — queued mutations survive
         const state = tx.objectStore('state');
-        state.delete('watermark'); // sync watermark — full resync next pull
+        state.delete('watermark');
         state.delete('upstream_watermark'); // legacy key name, if ever written
-        // stale pointer: the lists store was just reseeded, re-resolve (FR-020)
-        state.delete('active_list');
-        // 'session' + 'pending_history_deletes' PRESERVED (A7)
+        state.delete('active_list'); // stale pointer — re-resolve (FR-020)
+      }
+      // schema v3 — retire indexes off every DB that may carry them
+      // (v1-created stores had them too; guarded for safety).
+      if (oldVersion >= 1) {
+        for (const { store, name } of RETIRED_INDEXES) {
+          const os = tx.objectStore(store);
+          if (Array.from(os.indexNames as ArrayLike<string>).includes(name)) os.deleteIndex(name);
+        }
       }
     },
   });
@@ -230,102 +175,70 @@ export function initDb(): Promise<IDBPDatabase<ShoplistDB>> {
   return dbp;
 }
 
-async function conn(): Promise<IDBPDatabase<ShoplistDB>> {
-  return initDb();
+// ---- per-store CRUD factory (items / history / lists share one shape) ----
+
+function crud<S extends 'items' | 'history' | 'lists'>(store: S) {
+  type Value = ShoplistDB[S]['value'];
+  return {
+    getAll: async (): Promise<Value[]> => (await initDb()).getAll(store),
+    getOne: async (id: string): Promise<Value | undefined> => (await initDb()).get(store, id),
+    put: async (value: Value): Promise<void> => {
+      await (await initDb()).put(store, value);
+    },
+    putMany: async (values: Value[]): Promise<void> => {
+      const db = await initDb();
+      const tx = db.transaction(store, 'readwrite');
+      for (const value of values) tx.store.put(value);
+      await tx.done;
+    },
+    remove: async (id: string): Promise<void> => {
+      await (await initDb()).delete(store, id);
+    },
+  };
 }
+
+const itemsCrud = crud('items');
+const historyCrud = crud('history');
+const listsCrud = crud('lists');
 
 // ---- items ----
-
-export async function getAllItems(): Promise<Item[]> {
-  return (await conn()).getAll('items');
-}
-
-export async function getItem(id: string): Promise<Item | undefined> {
-  return (await conn()).get('items', id);
-}
-
-export async function putItem(item: Item): Promise<void> {
-  const db = await conn();
-  await db.put('items', item);
-}
-
-export async function putItems(items: Item[]): Promise<void> {
-  const db = await conn();
-  const tx = db.transaction('items', 'readwrite');
-  for (const item of items) tx.store.put(item);
-  await tx.done;
-}
-
-export async function deleteItemDoc(id: string): Promise<void> {
-  const db = await conn();
-  await db.delete('items', id);
-}
-
+export const getAllItems = itemsCrud.getAll;
+export const getItem = itemsCrud.getOne;
+export const putItem = itemsCrud.put;
+export const putItems = itemsCrud.putMany;
+export const deleteItemDoc = itemsCrud.remove;
 // ---- history ----
-
-export async function getAllHistory(): Promise<HistoryEntry[]> {
-  return (await conn()).getAll('history');
-}
-
-export async function getHistoryEntry(id: string): Promise<HistoryEntry | undefined> {
-  return (await conn()).get('history', id);
-}
-
-export async function putHistory(entry: HistoryEntry): Promise<void> {
-  const db = await conn();
-  await db.put('history', entry);
-}
-
-export async function deleteHistory(id: string): Promise<void> {
-  const db = await conn();
-  await db.delete('history', id);
-}
-
-// ---- lists (T006) ----
-
-export async function getAllLists(): Promise<List[]> {
-  return (await conn()).getAll('lists');
-}
-
-export async function getList(id: string): Promise<List | undefined> {
-  return (await conn()).get('lists', id);
-}
-
-export async function putList(list: List): Promise<void> {
-  const db = await conn();
-  await db.put('lists', list);
-}
-
-export async function putLists(lists: List[]): Promise<void> {
-  const db = await conn();
-  const tx = db.transaction('lists', 'readwrite');
-  for (const list of lists) tx.store.put(list);
-  await tx.done;
-}
+export const getAllHistory = historyCrud.getAll;
+export const getHistoryEntry = historyCrud.getOne;
+export const putHistory = historyCrud.put;
+export const deleteHistory = historyCrud.remove;
+// ---- lists ----
+export const getAllLists = listsCrud.getAll;
+export const getList = listsCrud.getOne;
+export const putList = listsCrud.put;
+export const putLists = listsCrud.putMany;
 
 // ---- outbox (queue order = seq order; mutations persist BEFORE network) ----
 
 export async function enqueueOutbox(entry: OutboxEntry): Promise<OutboxStored> {
-  const db = await conn();
+  const db = await initDb();
   const seq = await db.add('outbox', entry as OutboxStored);
   return { ...entry, seq } as OutboxStored;
 }
 
 /** All queued entries in enqueue order. */
 export async function getOutbox(): Promise<OutboxStored[]> {
-  const db = await conn();
-  const all = await db.getAll('outbox');
+  const all = await (await initDb()).getAll('outbox');
   return all.sort((a, b) => a.seq - b.seq);
 }
 
 export async function updateOutboxEntry(entry: OutboxStored): Promise<void> {
-  const db = await conn();
-  await db.put('outbox', entry);
+  await (await initDb()).put('outbox', entry);
 }
 
 export async function deleteOutboxSeqs(seqs: number[]): Promise<void> {
   if (seqs.length === 0) return;
-  const db = await conn();
+  const db = await initDb();
   const tx = db.transaction('outbox', 'readwrite');
   for (const seq of seqs) tx.store.delete(seq);
   await tx.done;
@@ -334,26 +247,21 @@ export async function deleteOutboxSeqs(seqs: number[]): Promise<void> {
 // ---- state (watermark, tokens, pending flags) ----
 
 export async function getState<T>(key: string): Promise<T | null> {
-  const db = await conn();
-  const value = await db.get('state', key);
+  const value = await (await initDb()).get('state', key);
   return (value ?? null) as T | null;
 }
 
 export async function setState(key: string, value: unknown): Promise<void> {
-  const db = await conn();
-  await db.put('state', value as never, key);
+  await (await initDb()).put('state', value as never, key);
 }
 
 // ---- test helpers ----
 
 export async function clearStores(): Promise<void> {
-  const db = await conn();
-  const tx = db.transaction(['items', 'history', 'lists', 'outbox', 'state'], 'readwrite');
-  tx.objectStore('items').clear();
-  tx.objectStore('history').clear();
-  tx.objectStore('lists').clear();
-  tx.objectStore('outbox').clear();
-  tx.objectStore('state').clear();
+  const db = await initDb();
+  const stores = ['items', 'history', 'lists', 'outbox', 'state'] as const;
+  const tx = db.transaction([...stores], 'readwrite');
+  for (const store of stores) tx.objectStore(store).clear();
   await tx.done;
 }
 
@@ -365,8 +273,7 @@ export async function resetForTests(): Promise<void> {
 /** Closes the module connection and deletes the whole DB (no re-open). */
 export async function deleteDatabaseForTests(): Promise<void> {
   if (dbp) {
-    const closed = dbp.then((db) => db.close());
-    await closed;
+    await dbp.then((db) => db.close());
     dbp = null;
   }
   await new Promise<void>((resolve, reject) => {

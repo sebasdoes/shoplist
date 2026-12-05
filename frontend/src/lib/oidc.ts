@@ -1,13 +1,16 @@
 // T009 — OIDC public client with PKCE (S256) against Pocket ID.
 // Token cache lives in IndexedDB (state store). 401 -> silent refresh via
-// refresh_token, else interactive redirect. Session claims also feed T022
-// (display name).
+// refresh_token, else interactive redirect. Session claims also feed T022.
+// Wave-2: endpoints resolve ONCE (runtime config → discovery → issuer-derived
+// fallback; single cache in memory + state store); expiry is computed exactly
+// once at token save (Session.exp) and checked by one helper.
 import * as db from './db';
 import { config, loadRuntimeConfig } from './config';
 import { logBreadcrumb } from './log';
 
 const SESSION_KEY = 'session';
 const VERIFIER_KEY = 'pkce_code_verifier';
+const STATE_KEY = 'oidc_state';
 const ENDPOINTS_KEY = 'oidc_endpoints';
 
 export interface Session {
@@ -27,12 +30,15 @@ interface TokenResponse {
   expires_in?: number;
 }
 
-interface Endpoints {
+export interface Endpoints {
   authorization_endpoint: string;
   token_endpoint: string;
 }
 
 let cached: Session | null | undefined;
+let endpointsCache: Endpoints | null = null;
+/** Shared in-flight resolution — concurrent callers never fetch discovery twice. */
+let endpointsOnce: Promise<Endpoints> | null = null;
 
 export function defaultEndpoints(): Endpoints {
   return {
@@ -41,32 +47,34 @@ export function defaultEndpoints(): Endpoints {
   };
 }
 
-let endpointsCache: Endpoints | null = null;
-
-export async function getEndpoints(): Promise<Endpoints> {
+async function resolveEndpoints(): Promise<Endpoints> {
   await loadRuntimeConfig();
-  if (endpointsCache) return endpointsCache;
-  const fallback = defaultEndpoints();
   try {
     const res = await fetch(`${config.oidcIssuer}/.well-known/openid-configuration`);
     if (res.ok) {
       const disc = (await res.json()) as Partial<Endpoints>;
       if (disc.authorization_endpoint && disc.token_endpoint) {
-        endpointsCache = {
+        const found: Endpoints = {
           authorization_endpoint: disc.authorization_endpoint,
           token_endpoint: disc.token_endpoint,
         };
-        await db.setState(ENDPOINTS_KEY, endpointsCache);
-        return endpointsCache;
+        await db.setState(ENDPOINTS_KEY, found); // persist: offline warm start
+        return (endpointsCache = found);
       }
     }
   } catch {
-    /* offline / discovery unavailable */
+    /* offline / discovery unavailable → IDB cache, then issuer fallback */
   }
-  if (!endpointsCache) {
-    endpointsCache = (await db.getState<Endpoints>(ENDPOINTS_KEY)) ?? null;
-  }
-  return endpointsCache ?? fallback;
+  endpointsCache ??= (await db.getState<Endpoints>(ENDPOINTS_KEY)) ?? null;
+  return endpointsCache ?? (endpointsCache = defaultEndpoints());
+}
+
+/** Resolves endpoints once: a successful resolution is memoized for the
+ * session; a failed one (no discovery, no cache) may retry next time. */
+export function getEndpoints(): Promise<Endpoints> {
+  if (endpointsCache) return Promise.resolve(endpointsCache);
+  endpointsOnce ??= resolveEndpoints().finally(() => (endpointsOnce = null));
+  return endpointsOnce;
 }
 
 // ---- PKCE primitives ----
@@ -74,22 +82,18 @@ export async function getEndpoints(): Promise<Endpoints> {
 export function base64UrlEncodeBytes(bytes: Uint8Array): string {
   let bin = '';
   for (const b of bytes) bin += String.fromCharCode(b);
-  const b64 = btoa(bin);
-  return b64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
-export function randomCodeVerifier(): string {
-  const bytes = new Uint8Array(48); // -> 64 base64url chars (allowed: 43..128)
-  crypto.getRandomValues(bytes);
-  return base64UrlEncodeBytes(bytes);
+/** Random base64url token: 48 bytes → 64 chars (verifier, allowed 43..128);
+ * 24 bytes → 32 chars (state, Pocket ID needs >= 8; doubles as CSRF guard). */
+function randomB64Url(bytes: number): string {
+  const buf = new Uint8Array(bytes);
+  crypto.getRandomValues(buf);
+  return base64UrlEncodeBytes(buf);
 }
-
-/** OIDC state: required by Pocket ID (>= 8 chars); doubles as CSRF guard. */
-export function randomState(): string {
-  const bytes = new Uint8Array(24); // 32 base64url chars
-  crypto.getRandomValues(bytes);
-  return base64UrlEncodeBytes(bytes);
-}
+export const randomCodeVerifier = (): string => randomB64Url(48);
+export const randomState = (): string => randomB64Url(24);
 
 export async function pkceChallengeS256(verifier: string): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier));
@@ -119,33 +123,29 @@ export function buildAuthorizeUrl(
   scopes = config.oidcScopes,
 ): string {
   const url = new URL(endpoints.authorization_endpoint);
-  url.searchParams.set('response_type', 'code');
-  url.searchParams.set('client_id', clientId);
-  url.searchParams.set('redirect_uri', redirectUri);
-  url.searchParams.set('scope', scopes);
-  url.searchParams.set('state', state);
-  url.searchParams.set('code_challenge', challenge);
-  url.searchParams.set('code_challenge_method', 'S256');
+  const params: [string, string][] = [
+    ['response_type', 'code'],
+    ['client_id', clientId],
+    ['redirect_uri', redirectUri],
+    ['scope', scopes],
+    ['state', state],
+    ['code_challenge', challenge],
+    ['code_challenge_method', 'S256'],
+  ];
+  for (const [k, v] of params) url.searchParams.set(k, v);
   return url.toString();
 }
-
-const STATE_KEY = 'oidc_state';
 
 export async function startLogin(): Promise<void> {
   const verifier = randomCodeVerifier();
   const state = randomState();
   await db.setState(VERIFIER_KEY, verifier);
   await db.setState(STATE_KEY, state);
-  const challenge = await pkceChallengeS256(verifier);
-  const endpoints = await getEndpoints();
-  const url = buildAuthorizeUrl(endpoints, challenge, state);
-  if (typeof location !== 'undefined') {
-    location.assign(url);
-  }
+  const url = buildAuthorizeUrl(await getEndpoints(), await pkceChallengeS256(verifier), state);
+  if (typeof location !== 'undefined') location.assign(url);
 }
 
 async function tokenRequest(body: URLSearchParams): Promise<TokenResponse> {
-  await loadRuntimeConfig();
   const endpoints = await getEndpoints();
   const res = await fetch(endpoints.token_endpoint, {
     method: 'POST',
@@ -154,56 +154,6 @@ async function tokenRequest(body: URLSearchParams): Promise<TokenResponse> {
   });
   if (!res.ok) throw new Error(`token endpoint returned ${res.status}`);
   return (await res.json()) as TokenResponse;
-}
-
-function extractClaims(t: TokenResponse): Record<string, unknown> {
-  let claims: Record<string, unknown> = {};
-  try {
-    if (t.id_token) claims = decodeJwtPayload(t.id_token);
-  } catch {
-    claims = {};
-  }
-  if (!claims.sub) {
-    try {
-      claims = decodeJwtPayload(t.access_token);
-    } catch {
-      claims = {};
-    }
-  }
-  return claims;
-}
-
-async function saveTokens(t: TokenResponse): Promise<Session> {
-  const claims = extractClaims(t);
-  const sub = String(claims.sub ?? '');
-  const raw =
-    (typeof claims.name === 'string' && claims.name) ||
-    (typeof claims.preferred_username === 'string' && claims.preferred_username) ||
-    sub ||
-    'Household member';
-  // First name only: the list header shows who's shopping, not their full name.
-  const name = raw.includes('@')
-    ? raw.split('@')[0].split('.')[0]
-    : raw.trim().split(/\s+/)[0] || raw;
-  // Client clock is only used to decide when to *proactively* refresh;
-  // ordering/conflicts remain server-stamped (constitution IV).
-  const exp =
-    t.expires_in !== undefined
-      ? Date.now() / 1000 + t.expires_in
-      : typeof claims.exp === 'number'
-        ? claims.exp
-        : Date.now() / 1000 + 3600;
-  const session: Session = {
-    access_token: t.access_token,
-    refresh_token: t.refresh_token ?? null,
-    id_token: t.id_token ?? null,
-    exp,
-    sub,
-    name,
-  };
-  cached = session;
-  await db.setState(SESSION_KEY, session);
-  return session;
 }
 
 /** Exchange an authorization code (called with params from the redirect). */
@@ -221,6 +171,62 @@ export async function completeLoginWithCode(code: string, verifier: string): Pro
   return saveTokens(token);
 }
 
+/** saveTokens — THE single expiry path: Session.exp is computed exactly here,
+ * once per token save. Client clock only decides proactive refresh. */
+function saveTokens(t: TokenResponse): Promise<Session> {
+  const parse = (jwt?: string): Record<string, unknown> | null => {
+    try {
+      return jwt ? decodeJwtPayload(jwt) : null;
+    } catch {
+      return null;
+    }
+  };
+  // Claims: id_token payload; if it lacks `sub` (or fails to parse), the
+  // access_token payload is the fallback (original order kept verbatim).
+  const claims: Record<string, unknown> = parse(t.id_token)?.sub
+    ? parse(t.id_token)!
+    : (parse(t.access_token) ?? {});
+  const sub = String(claims.sub ?? '');
+  const raw =
+    (typeof claims.name === 'string' && claims.name) ||
+    (typeof claims.preferred_username === 'string' && claims.preferred_username) ||
+    sub ||
+    'Household member';
+  // First name only: the header shows who's shopping, not their full name.
+  const name = raw.includes('@')
+    ? raw.split('@')[0].split('.')[0]
+    : raw.trim().split(/\s+/)[0] || raw;
+  const session: Session = {
+    access_token: t.access_token,
+    refresh_token: t.refresh_token ?? null,
+    id_token: t.id_token ?? null,
+    exp:
+      t.expires_in !== undefined
+        ? Date.now() / 1000 + t.expires_in
+        : typeof claims.exp === 'number'
+          ? claims.exp
+          : Date.now() / 1000 + 3600,
+    sub,
+    name,
+  };
+  cached = session;
+  return db.setState(SESSION_KEY, session).then(() => session);
+}
+
+/** Drop callback URL params so a reload cannot re-enter the flow. */
+function cleanRedirect(): void {
+  if (typeof history !== 'undefined') history.replaceState(null, '', location.pathname);
+}
+
+/** Soft-fail the redirect: surface (optional console error + breadcrumb),
+ * clean the URL, report false. */
+function bail(msg: string, consoleErr = false): false {
+  if (consoleErr) console.error(msg);
+  void logBreadcrumb(msg);
+  cleanRedirect();
+  return false;
+}
+
 /** Detects ?code= on the callback URL and completes the flow. Returns true on login.
  * Verifies the OIDC state parameter (CSRF guard); surfaces provider errors. */
 export async function handleRedirectIfPresent(): Promise<boolean> {
@@ -228,24 +234,14 @@ export async function handleRedirectIfPresent(): Promise<boolean> {
   const params = new URLSearchParams(location.search);
   const oidcError = params.get('error');
   if (oidcError) {
-    const msg = `oidc_error ${oidcError}: ${params.get('error_description') ?? ''}`;
-    console.error(msg);
-    void logBreadcrumb(msg);
-    if (typeof history !== 'undefined') {
-      history.replaceState(null, '', location.pathname);
-    }
-    return false;
+    return bail(`oidc_error ${oidcError}: ${params.get('error_description') ?? ''}`, true);
   }
   const code = params.get('code');
   if (!code) return false;
   const expected = await db.getState<string>(STATE_KEY);
   const returned = params.get('state');
   if (!expected || !returned || returned !== expected) {
-    void logBreadcrumb(`state-mismatch returned=${returned ?? 'none'}`);
-    if (typeof history !== 'undefined') {
-      history.replaceState(null, '', location.pathname);
-    }
-    return false;
+    return bail(`state-mismatch returned=${returned ?? 'none'}`);
   }
   // Idempotency FIRST: on a double-loaded callback the verifier is already
   // cleared and the code already (attempted to be) consumed.
@@ -253,9 +249,7 @@ export async function handleRedirectIfPresent(): Promise<boolean> {
   if (consumed === code) {
     // Session should already be cached from the first pass; just clean up.
     await clearLoginState();
-    if (typeof history !== 'undefined') {
-      history.replaceState(null, '', location.pathname);
-    }
+    cleanRedirect();
     return true;
   }
   const verifier = await db.getState<string>(VERIFIER_KEY);
@@ -264,21 +258,14 @@ export async function handleRedirectIfPresent(): Promise<boolean> {
     await completeLoginWithCode(code, verifier);
   } catch (e) {
     const msg = `token-exchange-failed ${e instanceof Error ? `${e.name}: ${e.message}` : String(e)}`;
-    console.error(msg);
-    void logBreadcrumb(msg);
-    // Mark the code consumed anyway: a retry of this URL can never succeed and
-    // would only 400 again; the user signs in fresh instead of dead-ending.
+    // Mark the code consumed anyway: a retry of this URL can never succeed
+    // and would only 400 again; the user signs in fresh instead of dead-ending.
     await db.setState('oidc_consumed_code', code);
-    if (typeof history !== 'undefined') {
-      history.replaceState(null, '', location.pathname);
-    }
-    return false;
+    return bail(msg, true);
   }
   await db.setState('oidc_consumed_code', code);
   await db.setState(STATE_KEY, null);
-  if (typeof history !== 'undefined') {
-    history.replaceState(null, '', location.pathname);
-  }
+  cleanRedirect();
   return true;
 }
 
@@ -312,6 +299,11 @@ export async function refreshSession(): Promise<Session | null> {
   }
 }
 
+/** Freshness — the ONE expiry decision point (30s skew, proactive refresh only). */
+function isFresh(s: Session, nowSec: number = Date.now() / 1000): boolean {
+  return s.exp > nowSec + 30;
+}
+
 /**
  * Returns a valid access token, or null when interactive sign-in is needed.
  * Never triggers an interactive redirect (does not block offline usage).
@@ -322,7 +314,7 @@ export async function ensureFreshToken(): Promise<string | null> {
     if (await handleRedirectIfPresent()) s = await getSession();
   }
   if (!s) return null;
-  if (s.exp > Date.now() / 1000 + 30) return s.access_token; // 30s skew guard
+  if (isFresh(s)) return s.access_token;
   s = await refreshSession();
   return s ? s.access_token : null;
 }
@@ -344,4 +336,5 @@ export async function signOut(): Promise<void> {
 export function resetForTests(): void {
   cached = undefined;
   endpointsCache = null;
+  endpointsOnce = null;
 }

@@ -39,6 +39,9 @@ def rsa():
 
 @pytest.fixture
 def client(tmp_path, rsa):
+    """Fresh app per test: create_app() builds its own app-lifetime shared
+    SQLite connection (opened lazily on that tmp_path DB), so no extra reset
+    hook is needed for TestClient-per-test isolation."""
     from fastapi.testclient import TestClient
 
     from app.auth import create_jwks_provider

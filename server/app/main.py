@@ -46,6 +46,91 @@ _SSE_MAX_STREAMS = 10
 _sse_active = 0
 _sse_lock = threading.Lock()
 
+# --- Shared SSE rev-poller (one per app instance, created on first stream) ---
+_SSE_POLL_INTERVAL = 0.5  # seconds; matches the former per-stream sleep
+_SSE_KEEP_ALIVE_TICKS = 40  # 40 * 0.5 s ≈ 20 s heartbeat through proxies
+
+
+class _SSEBroadcaster:
+    """ONE background task per app polls the global rev every 0.5 s and wakes
+    every open SSE stream. Replaces the per-client dedicated connection + poll
+    loop: the poller holds the shared connection's lock (app.state.db_lock)
+    only for the instant it takes to read one rev, and streams wake from the
+    shared tick instead of running their own timers.
+
+    Broadcast mechanics: each stream registers an asyncio.Event created in its
+    OWN event loop; every tick the poller wakes each subscriber via
+    loop.call_soon_threadsafe(event.set) — thread-safe and loop-agnostic
+    (stream generators may run on different loops, e.g. one portal per
+    TestClient stream). Per-tick semantics identical to the old per-stream
+    loop: streams re-verify their token exp each tick (expiring → close, no
+    data) and count idle ticks for the ~20 s keep-alive comment; the tick
+    broadcasts regardless of rev.
+    """
+
+    def __init__(self, app: FastAPI):
+        self._app = app
+        self.rev = 0  # latest rev read by the poller (plain attr; GIL-atomic)
+        self.streams = 0  # attached streams; poller tears down at 0
+        self._subs: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
+        self._subs_lock = threading.Lock()
+        self._task: asyncio.Task | None = None
+
+    def _read_rev(self) -> int:
+        with self._app.state.db_lock:
+            conn = self._app.state.db_conn
+            if conn is None:
+                conn = self._app.state.db_conn = db.connect(self._app.state.db_path)
+            return db.current_rev(conn)
+
+    async def _poll_loop(self) -> None:
+        while True:
+            await asyncio.sleep(_SSE_POLL_INTERVAL)
+            try:
+                self.rev = await run_in_threadpool(self._read_rev)
+            except Exception as exc:  # noqa: BLE001 — the tick must survive so
+                # the exp re-check and keep-alive never starve on a transient
+                # read error; rev stays stale until the next tick succeeds.
+                logger.warning("sse-rev-poll error=%r", exc)
+            with self._subs_lock:
+                subscribers = list(self._subs)
+            for loop, event in subscribers:
+                try:
+                    loop.call_soon_threadsafe(event.set)
+                except RuntimeError:
+                    pass  # subscriber's loop already closed; it detaches itself
+
+    def attach(self) -> tuple[asyncio.AbstractEventLoop, asyncio.Event]:
+        loop = asyncio.get_running_loop()
+        subscriber = (loop, asyncio.Event())
+        with self._subs_lock:
+            self._subs.append(subscriber)
+        return subscriber
+
+    def detach(self, subscriber: tuple[asyncio.AbstractEventLoop, asyncio.Event]) -> None:
+        with self._subs_lock:
+            try:
+                self._subs.remove(subscriber)
+            except ValueError:
+                pass
+
+    def ensure_started(self) -> None:
+        if self._task is not None and self._task.done():
+            self._task = None  # defensive: never restart on a finished task
+        if self._task is None:
+            self._task = asyncio.create_task(self._poll_loop())
+
+    def shutdown(self) -> None:
+        # Clear _task FIRST and tolerate a closed loop: teardown can run while
+        # the owning loop is already shutting down (e.g. TestClient teardown),
+        # and a raise here would skip the caller's remaining finally cleanup.
+        task, self._task = self._task, None
+        if task is not None and not task.done():
+            try:
+                task.cancel()
+            except RuntimeError:
+                pass
+
 
 def _client_ip(request: Request) -> str:
     """Best-effort client identity for rate limiting: X-Forwarded-For's first
@@ -96,16 +181,35 @@ def create_app(
     app.state.settings = settings
     app.state.db_path = db_path or settings.shoplist_db
     app.state.auth_dep = auth_dep
+    # App-lifetime shared SQLite connection (opened lazily on first DB use;
+    # migrate() runs exactly once, inside db.connect). Every access — handlers
+    # and the SSE rev-poller's tick — goes through db_lock so the raw
+    # sqlite3.Connection (check_same_thread=False) is always touched by exactly
+    # one thread at a time.
+    app.state.db_lock = threading.Lock()
+    app.state.db_conn = None  # sqlite3.Connection | None (opened lazily)
+    # Shared SSE rev-poller state (_SSEBroadcaster | None): created on the
+    # first stream, torn down when the last stream detaches.
+    app.state.sse_broadcaster = None
 
     api = APIRouter(prefix="/api/v1")
 
     def get_conn() -> Iterator[sqlite3.Connection]:
-        """Request-scoped SQLite connection (connect() runs migrate())."""
-        conn = db.connect(app.state.db_path)
-        try:
+        """Yield the shared connection while holding db_lock for the whole
+        handler (FastAPI runs yield-dependency teardown after the response, so
+        the lock covers the handler body exactly — same shape as the docs'
+        lock dependency pattern)."""
+        with app.state.db_lock:
+            if app.state.db_conn is None:
+                app.state.db_conn = db.connect(app.state.db_path)
+            conn = app.state.db_conn
+            if conn.in_transaction:
+                # Safety net: never inherit a transaction left open by a
+                # handler that died between BEGIN and its ROLLBACK (all
+                # current BEGIN/ROLLBACK pairs are exception-safe; this guards
+                # future ones).
+                conn.execute("ROLLBACK")
             yield conn
-        finally:
-            conn.close()
 
     @api.post("/sync/push", response_model=PushResponse)
     def post_push(
@@ -228,29 +332,50 @@ def create_app(
 
         async def stream():
             global _sse_active
-            conn = db.connect(app.state.db_path)
+            broadcaster = app.state.sse_broadcaster
+            if broadcaster is None:
+                broadcaster = _SSEBroadcaster(app)
+                app.state.sse_broadcaster = broadcaster
+            broadcaster.streams += 1
+            subscriber = broadcaster.attach()  # (loop, tick Event) for this stream
+            broadcaster.ensure_started()
             try:
-                last = db.current_rev(conn)
+                # Rev snapshot at attach, taken under the shared lock (same
+                # read, same failure timing, as the old per-stream code's
+                # db.current_rev right after opening its connection).
+                last = await run_in_threadpool(broadcaster._read_rev)
                 yield "data: connected\n\n"
                 idle_ticks = 0
                 while True:
-                    await asyncio.sleep(0.5)
+                    # Wake on the shared poller's tick (every 0.5 s); the tick
+                    # broadcasts regardless of rev, so exp re-checks and the
+                    # keep-alive counter run at the old per-stream cadence.
+                    loop, tick = subscriber
+                    await tick.wait()
+                    tick.clear()
                     if exp is not None and time.time() >= exp:
                         return  # token expired: close the stream (re-auth → reopen)
-                    rev = db.current_rev(conn)
+                    rev = broadcaster.rev
                     if rev != last:
                         last = rev
                         idle_ticks = 0
                         yield "data: changed\n\n"
                     else:
                         idle_ticks += 1
-                        if idle_ticks >= 40:  # ~20 s heartbeat through proxies
+                        if idle_ticks >= _SSE_KEEP_ALIVE_TICKS:
                             idle_ticks = 0
                             yield ": keep-alive\n\n"
             finally:
-                conn.close()
                 with _sse_lock:
                     _sse_active -= 1
+                broadcaster.detach(subscriber)
+                broadcaster.streams -= 1
+                if broadcaster.streams <= 0:
+                    # Last stream gone: stop the poller (and drop the
+                    # broadcaster so the next stream starts fresh in its own
+                    # loop — also keeps TestClient isolation clean).
+                    broadcaster.shutdown()
+                    app.state.sse_broadcaster = None
 
         return StreamingResponse(
             stream(),

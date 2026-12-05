@@ -26,6 +26,16 @@ import {
   slotIndexAt,
   type RowRect,
 } from '../src/lib/drag';
+import {
+  ghostGrabOffset,
+  ghostSettleDelta,
+  ghostTopAt,
+  nextScrollY,
+  pressHoldMs,
+  slotAtClientY,
+  wobbleExceeded,
+} from '../src/lib/drag-machine';
+import { GHOST_INDENT_PX, LONG_PRESS_MS } from '../src/lib/timings';
 import { configureTestApi, seedItem, seedList, runSyncNow } from './helpers';
 import { clearPostMutationTimerForTests } from './helpers';
 
@@ -357,6 +367,67 @@ describe('drag math (src/lib/drag.ts)', () => {
     expect(moveItemToIndex(['a', 'b'], 'a', -3)).toEqual(['a', 'b']); // clamped
     expect(sequenceChanged(['a', 'b'], ['b', 'a'])).toBe(true);
     expect(sequenceChanged(['a', 'b'], ['a', 'b'])).toBe(false);
+  });
+});
+
+// wave-2 prep — the pure drag-machine helpers a wave-3 component rewiring
+// will call. Each test mirrors the inline App.svelte expression it extracts.
+describe('drag machine (src/lib/drag-machine.ts)', () => {
+  const rects: RowRect[] = [
+    { top: 100, bottom: 200 },
+    { top: 200, bottom: 300 },
+  ];
+
+  it('slotAtClientY adds the scroll offset before resolving document-space slots', () => {
+    // rects in document coords: row1 100..200 (mid 150), row2 200..300 (mid 250)
+    expect(slotAtClientY(rects, 125, 0)).toBe(0); // unscrolled: doc 125 → top half of row 1
+    expect(slotAtClientY(rects, 125, 50)).toBe(1); // doc 175 → top half of row 2
+    expect(slotAtClientY(rects, 250, 50)).toBe(2); // doc 300 → below everything
+    expect(slotAtClientY(rects, 80, 100)).toBe(1); // doc 180 → still top half of row 2
+  });
+
+  it('nextScrollY applies the edge auto-scroll velocity to the current offset', () => {
+    expect(nextScrollY(1000, 400, 800)).toBe(1000); // middle: stands still
+    expect(nextScrollY(1000, 0, 800)).toBe(984); // top edge: -16/frame
+    expect(nextScrollY(1000, 800, 800)).toBe(1016); // bottom edge: +16/frame
+    expect(nextScrollY(1000, 36, 800)).toBeLessThan(1000); // ramps toward the edge
+    expect(nextScrollY(1000, 36, 800)).toBeGreaterThan(984);
+  });
+
+  it('wobbleExceeded cancels the pending press on any axis beyond the threshold', () => {
+    expect(wobbleExceeded(100, 100, 105, 105)).toBe(false); // inside 8px wobble
+    expect(wobbleExceeded(100, 100, 108, 100)).toBe(false); // exactly at threshold: not exceeded
+    expect(wobbleExceeded(100, 100, 109, 100)).toBe(true); // x overshoot
+    expect(wobbleExceeded(100, 100, 100, 109)).toBe(true); // y overshoot
+    // a custom wobble (wave-3 parameterization) is honored
+    expect(wobbleExceeded(100, 100, 120, 100, 20)).toBe(false);
+    expect(wobbleExceeded(100, 100, 121, 100, 20)).toBe(true);
+  });
+
+  it('pressHoldMs keeps the single long-press timing source of truth', () => {
+    expect(pressHoldMs()).toBe(LONG_PRESS_MS);
+    expect(pressHoldMs()).toBe(420);
+  });
+
+  it('ghost grab offset + top arithmetic match the inline lift/track expressions', () => {
+    // lift: offset = pointer y − row top
+    expect(ghostGrabOffset(150, 120)).toBe(30);
+    // track: top = pointer y − offset (fixed positioning)
+    expect(ghostTopAt(150, 30)).toBe(120);
+    expect(ghostTopAt(200, ghostGrabOffset(150, 120))).toBe(170);
+  });
+
+  it('ghostSettleDelta flies to the target slot with the display indent', () => {
+    // inline math: dx = target.left + GHOST_INDENT_PX − cur.left; dy = target.top − cur.top
+    expect(ghostSettleDelta({ left: 40, top: 100 }, { left: 30, top: 220 })).toEqual({
+      dx: 30 + GHOST_INDENT_PX - 40,
+      dy: 120,
+    });
+    expect(ghostSettleDelta({ left: 0, top: 0 }, null)).toEqual({ dx: 0, dy: 0 }); // no target row
+    expect(ghostSettleDelta({ left: 0, top: 0 }, { left: 0, top: 0 }, 0)).toEqual({
+      dx: 0,
+      dy: 0,
+    }); // custom indent parameterized
   });
 });
 

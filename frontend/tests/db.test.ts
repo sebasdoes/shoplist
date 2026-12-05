@@ -183,7 +183,8 @@ describe('db (T010)', () => {
       req.onerror = () => reject(req.error);
     });
 
-    // initDb opens at DB_VERSION=2 → the v1→v2 upgrade runs.
+    // initDb opens at DB_VERSION=3 → the v1→v2 migration runs (plus the v3
+    // index retirement below).
     await db.initDb();
 
     // 1. the queued mutation SURVIVED the migration (never dropped by an upgrade)
@@ -223,5 +224,103 @@ describe('db (T010)', () => {
     });
     expect(await db.getOutbox()).toHaveLength(2);
     expect(e2.seq).toBe(2);
+  });
+
+  it('v2→v3 upgrade retires the never-queried indexes and keeps every store and row', async () => {
+    // Start from a REAL v2 database (the pre-v3 schema: stores WITH the query
+    // indexes + the lists store), seeded the way an app at wave-1 looks.
+    await db.deleteDatabaseForTests();
+    await new Promise<void>((resolve, reject) => {
+      const req = indexedDB.open('shoplist', 2);
+      req.onupgradeneeded = () => {
+        const v2 = req.result;
+        const items = v2.createObjectStore('items', { keyPath: 'id' });
+        items.createIndex('by_rev', 'rev');
+        items.createIndex('by_status', 'status');
+        const history = v2.createObjectStore('history', { keyPath: 'id' });
+        history.createIndex('by_occurred_at', 'occurred_at');
+        history.createIndex('by_rev', 'rev');
+        v2.createObjectStore('lists', { keyPath: 'id' });
+        v2.createObjectStore('outbox', { keyPath: 'seq', autoIncrement: true });
+        v2.createObjectStore('state');
+      };
+      req.onsuccess = () => {
+        const v2 = req.result;
+        const tx = v2.transaction(['items', 'lists', 'outbox', 'state'], 'readwrite');
+        tx.objectStore('items').put({
+          id: 'i-1',
+          name: 'koffie',
+          name_key: 'koffie',
+          quantity: null,
+          note: null,
+          status: 'active',
+          staple: false,
+          tombstone: false,
+          created_by: 'test',
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+          rev: 3,
+          list_id: 'l1',
+          sort_order: 0,
+          ticked: false,
+          ticked_at: null,
+          local_created_at: new Date().toISOString(),
+        });
+        tx.objectStore('lists').put({
+          id: 'l1',
+          name: 'Boodschappen',
+          created_by: null,
+          created_at: new Date().toISOString(),
+          tombstone: false,
+          rev: 1,
+          sort_order: 0,
+        });
+        tx.objectStore('outbox').add({
+          op: 'trip',
+          trip: { id: 't1', list_id: 'l1', decisions: [] },
+          ts: new Date().toISOString(),
+        });
+        tx.objectStore('state').put(42, 'watermark');
+        tx.oncomplete = () => {
+          v2.close();
+          resolve();
+        };
+        tx.onerror = () => reject(tx.error);
+      };
+      req.onerror = () => reject(req.error);
+    });
+
+    // initDb opens at DB_VERSION=3 → the v2→v3 index retirement runs
+    await db.initDb();
+
+    // 1. data in EVERY store survived untouched
+    expect((await db.getItem('i-1'))?.name).toBe('koffie');
+    expect((await db.getItem('i-1'))?.rev).toBe(3);
+    expect((await db.getAllLists()).map((l) => l.id)).toEqual(['l1']);
+    const outbox = await db.getOutbox();
+    expect(outbox).toHaveLength(1);
+    expect(outbox[0].seq).toBe(1);
+    expect(await db.getState<number>('watermark')).toBe(42);
+
+    // 2. the stores still work read-write after the retirement
+    await db.putItem(makeItem({ id: 'i-2', name: 'thee', rev: 4 }));
+    expect((await db.getAllItems()).map((i) => i.id).sort()).toEqual(['i-1', 'i-2']);
+
+    // 3. the retired indexes are GONE (raw schema check on a second connection
+    // to the same, now-v3 database)
+    const raw = await new Promise<{ items: string[]; history: string[] }>((resolve, reject) => {
+      const req = indexedDB.open('shoplist'); // open existing at its current version
+      req.onsuccess = () => {
+        const d = req.result;
+        const names = (store: string) =>
+          Array.from(d.transaction(store, 'readonly').objectStore(store).indexNames).map(String);
+        const res = { items: names('items'), history: names('history') };
+        d.close();
+        resolve(res);
+      };
+      req.onerror = () => reject(req.error);
+    });
+    expect(raw.items).toEqual([]);
+    expect(raw.history).toEqual([]);
   });
 });
