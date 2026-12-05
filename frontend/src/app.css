@@ -261,6 +261,20 @@ button.brand-logo {
   font-size: 0.9rem;
 }
 
+/* feature-009: no text selection anywhere in the app — long-press is a drag
+   gesture here, and selection handles fight the pickup on mobile. Inputs
+   re-enable text behavior explicitly. */
+body {
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+input,
+textarea {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
 /* feature-009: the lifted drag ghost. GLOBAL stylesheet on purpose — the
    ghost is created via classList.add at runtime (never in component markup),
    and Svelte prunes scoped rules it can't match against the template

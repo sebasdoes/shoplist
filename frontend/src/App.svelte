@@ -254,6 +254,15 @@
     }
   }
 
+  /** Some engines start text selection mid-gesture despite user-select: none —
+   *  block the event itself while a press or drag is live. */
+  function selectstartGuard(event: Event): void {
+    if (dragId || press) event.preventDefault();
+  }
+  if (typeof window !== 'undefined') {
+    window.addEventListener('selectstart', selectstartGuard);
+  }
+
   /** After a long-press drag the finger-up synthesizes a click on the row —
    *  which would open the edit sheet. One capture-phase swallow, once. */
   let dropClickSuppress = false;
