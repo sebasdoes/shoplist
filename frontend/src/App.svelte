@@ -17,7 +17,10 @@
     reorderItems, // feature-004 (T006)
   } from './lib/stores';
   import {
+  animateRowShifts,
+  captureTops,
   moveItemToIndex,
+  pickRow,
   scrollVelocity,
   sequenceChanged,
   slotIndexAt,
@@ -83,6 +86,85 @@
     if (dragId) event.preventDefault();
   }
 
+  /** Pending long-press at LIST level (feature-008: gap-tolerant pickup).
+   *  The press may land in row padding or BETWEEN rows — pickRow() resolves
+   *  the closest row, then the 500ms hold starts the drag. */
+  let press: {
+    id: string;
+    listId: string;
+    startX: number;
+    startY: number;
+    timer: ReturnType<typeof setTimeout>;
+  } | null = null;
+
+  function cancelPendingPress(): void {
+    if (press) {
+      clearTimeout(press.timer);
+      press = null;
+    }
+  }
+
+  function detachPendingPressListeners(): void {
+    // no-op helper kept for symmetry with the add/remove pairs above
+  }
+
+  function onListPointerDown(event: PointerEvent): void {
+    if (!DRAG_FROM_LONG_PRESS || dragId || press) return;
+    if (event.button !== 0) return;
+    const container = listContainer;
+    if (!container || untickedOrder.length < 2) return;
+    const target = event.target as HTMLElement;
+    // buttons and inputs own their own gestures — never hijack them
+    if (target.closest('.tick, .step, .qty-side, button.tick, button.step')) return;
+
+    const rows = [
+      ...container.querySelectorAll<HTMLElement>('li[data-unticked="true"]'),
+    ];
+    if (rows.length < 2) return;
+    const hitId = pickRow(
+      event.clientY,
+      rows.map((el) => ({
+        id: el.dataset.id!,
+        top: el.getBoundingClientRect().top,
+        bottom: el.getBoundingClientRect().bottom,
+      })),
+    );
+    if (!hitId) return;
+    const hitItem = untickedById.get(hitId);
+    if (!hitItem) return;
+
+    // long-press would also hit the row's own tap-to-edit on release — the
+    // click-suppressor below swallows exactly that trailing click after a drag
+    const timer = setTimeout(() => {
+      const started = press;
+      press = null;
+      detachPendingPressListeners();
+      window.removeEventListener('pointermove', onPendingPressMove);
+      window.removeEventListener('pointerup', cancelPendingPress);
+      window.removeEventListener('pointercancel', cancelPendingPress);
+      window.removeEventListener('touchcancel', cancelPendingPress);
+      if (!started) return;
+      onHandleDown(started.id, started.listId, event, hitRowElement(container, started.id));
+    }, 500);
+    press = { id: hitId, listId: hitItem.list_id, startX: event.clientX, startY: event.clientY, timer };
+    window.addEventListener('pointermove', onPendingPressMove);
+    window.addEventListener('pointerup', cancelPendingPress);
+    window.addEventListener('pointercancel', cancelPendingPress);
+    window.addEventListener('touchcancel', cancelPendingPress);
+  }
+
+  function hitRowElement(container: HTMLElement, id: string): HTMLElement | null {
+    return container.querySelector<HTMLElement>(`li[data-id="${CSS.escape(id)}"]`);
+  }
+
+  function onPendingPressMove(event: PointerEvent): void {
+    if (!press) return;
+    // a real scroll intent cancels the press (same 8px wobble rule as rows)
+    if (Math.abs(event.clientX - press.startX) > 8 || Math.abs(event.clientY - press.startY) > 8) {
+      cancelPendingPress();
+    }
+  }
+
   function onHandleDown(
     id: string,
     listId: string,
@@ -114,6 +196,8 @@
       window.addEventListener('touchend', onDragEnd);
       window.addEventListener('touchcancel', onDragEnd);
       window.addEventListener('contextmenu', preventDefaultWhileDragging);
+    window.addEventListener('click', suppressDropClick, true);
+    dropClickSuppress = true;
     } else {
       // capture: pointermove/up keep flowing even when the pointer leaves the
       // row. For long-press drags the element must be handed over explicitly —
@@ -123,12 +207,26 @@
       window.addEventListener('pointermove', onDragMove);
       window.addEventListener('pointerup', onDragEnd);
       window.addEventListener('pointercancel', onPointerCancelDrag);
+      window.addEventListener('click', suppressDropClick, true);
+      dropClickSuppress = true;
     }
     window.addEventListener('touchmove', blockScrollDuringDrag, { passive: false });
   }
 
   function preventDefaultWhileDragging(event: Event): void {
     if (dragId) event.preventDefault();
+  }
+
+  /** After a long-press drag the finger-up synthesizes a click on the row —
+   *  which would open the edit sheet. One capture-phase swallow, once. */
+  let dropClickSuppress = false;
+
+  function suppressDropClick(event: MouseEvent): void {
+    if (dropClickSuppress) {
+      dropClickSuppress = false;
+      event.stopPropagation();
+      event.preventDefault();
+    }
   }
 
   /** Edge auto-scroll: keep scrolling while the drag pointer sits near the
@@ -155,7 +253,12 @@
 
   function onDragMove(event: PointerEvent): void {
     if (!dragId || event.pointerId === undefined) return;
+    const before = listContainer ? captureTops(listContainer) : null;
     updateDragAt(event.clientY);
+    // FLIP: rows slide into their new slot instead of snapping (feature-008)
+    requestAnimationFrame(() => {
+      if (listContainer && before) animateRowShifts(listContainer, before, dragId);
+    });
   }
 
   /** feature-007: touch takeover. Chrome/Android fire contextmenu + pointercancel
@@ -165,7 +268,11 @@
   function onTouchMoveDrag(event: TouchEvent): void {
     if (!dragId) return;
     event.preventDefault(); // block native scroll (would otherwise cancel us)
+    const before = listContainer ? captureTops(listContainer) : null;
     updateDragAt(event.touches[0]!.clientY);
+    requestAnimationFrame(() => {
+      if (listContainer && before) animateRowShifts(listContainer, before, dragId);
+    });
   }
 
   function onPointerCancelDrag(event: PointerEvent): void {
@@ -184,6 +291,8 @@
     window.removeEventListener('touchend', onDragEnd);
     window.removeEventListener('touchcancel', onDragEnd);
     window.removeEventListener('contextmenu', preventDefaultWhileDragging);
+    window.removeEventListener('click', suppressDropClick, true);
+    setTimeout(() => (dropClickSuppress = false), 700);
     const finalOrder = dragOrder;
     const listId = dragListId;
     const moved = sequenceChanged(startOrder, finalOrder);
@@ -345,7 +454,7 @@
 
   <AddBar onadd={(name, quantity) => void addItem({ name, quantity })} />
 
-  <ul class="list" bind:this={listContainer}>
+  <ul class="list" bind:this={listContainer} onpointerdown={onListPointerDown}>
     {#if $activeItems.length === 0}
       <li class="empty-hint">Nothing here yet — add the first item above.</li>
     {:else}
@@ -358,11 +467,9 @@
             ontoggle={(i) => void toggleTick(i)}
             onedit={(i) => (editing = i)}
             onqty={(i, d) => void bumpQuantity(i, d)}
+            longPressDrag={DRAG_FROM_LONG_PRESS}
             {...(DRAG_FROM_LONG_PRESS
-              ? {
-                  onlongpressstart: (_i, e, el) =>
-                    onHandleDown(untickedItem.id, untickedItem.list_id, e, el),
-                }
+              ? {}
               : {
                   onhandledown: (e: PointerEvent) =>
                     onHandleDown(untickedItem.id, untickedItem.list_id, e),

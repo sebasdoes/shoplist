@@ -19,6 +19,7 @@ import {
   setActiveList,
 } from '../src/lib/stores';
 import {
+  pickRow,
   scrollVelocity,
  moveItemToIndex, sequenceChanged, slotIndexAt, type RowRect } from '../src/lib/drag';
 import { configureTestApi, seedItem, seedList } from './helpers';
@@ -417,7 +418,7 @@ describe('long-press drag mode (feature-007)', () => {
         ontoggle: vi.fn(),
         onedit: vi.fn(),
         onqty: vi.fn(),
-        onlongpressstart: vi.fn(),
+        longPressDrag: true,
       },
     });
     expect(html).not.toContain('drag-handle');
@@ -432,10 +433,33 @@ describe('long-press drag mode (feature-007)', () => {
         ontoggle: vi.fn(),
         onedit: vi.fn(),
         onqty: vi.fn(),
-        onlongpressstart: vi.fn(),
+        longPressDrag: true,
       },
     });
     // ticked rows are not part of the undropped queue — no drag affordance
     expect(html).not.toContain('drag-handle');
+  });
+});
+
+describe('gap-tolerant row pickup (feature-008)', () => {
+  const rows = [
+    { id: 'a', top: 0, bottom: 60 },
+    { id: 'b', top: 70, bottom: 130 },
+    { id: 'c', top: 140, bottom: 200 },
+  ];
+
+  it('press inside a row picks that row', () => {
+    expect(pickRow(30, rows)).toBe('a');
+    expect(pickRow(160, rows)).toBe('c');
+  });
+
+  it('press in the GAP resolves to the row above', () => {
+    expect(pickRow(65, rows)).toBe('a'); // 60..70 gap
+    expect(pickRow(136, rows)).toBe('b'); // 130..140 gap
+  });
+
+  it('press slightly outside resolves to the nearest row', () => {
+    expect(pickRow(-5, rows)).toBe('a');
+    expect(pickRow(240, rows)).toBe('c');
   });
 });

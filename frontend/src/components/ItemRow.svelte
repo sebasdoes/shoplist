@@ -7,7 +7,7 @@
     onedit,
     onqty,
     onhandledown,
-    onlongpressstart,
+    longPressDrag = false,
     dragging = false,
   }: {
     item: Item;
@@ -18,54 +18,20 @@
      * Drag starts ONLY from the handle; long-press edit stays on the row body
      * and the tick checkbox is untouched. */
     onhandledown?: (event: PointerEvent) => void;
-    /** feature-007 — long-press on the row body starts the drag instead of
-     *  edit (tap still edits). captureEl is the press target element
-     *  (event.currentTarget is already nulled when the 500ms timer fires).
-     *  When set, the grip handle is NOT rendered; pass onhandledown again
-     *  to restore the grip. */
-    onlongpressstart?: (item: Item, event: PointerEvent, captureEl: HTMLElement) => void;
+    /** feature-007/008 — the LIST owns the long-press→drag; this row only
+     *  needs to know: no own edit long-press, no text selection, no Android
+     *  context menu. Grip mode (onhandledown) keeps the old edit long-press. */
+    longPressDrag?: boolean;
     dragging?: boolean;
   } = $props();
 
   let pressTimer: ReturnType<typeof setTimeout> | undefined;
-  /** pointerdown event carried into the long-press callback (drag needs it) */
-  let pressEvent: PointerEvent | undefined;
-  /** The row-body element, captured AT pointerdown — event.currentTarget is
-   *  nulled once dispatch ends, and the drag needs it 500ms later. */
-  let pressEl: HTMLElement | undefined;
-  /** true right after a long-press fired → swallow the trailing click */
-  let longPressFired = false;
-  let pressStartX = 0;
-  let pressStartY = 0;
 
-  // T030: long-press gesture. feature-007: with onlongpressstart the 500 ms
-  // hold starts a DRAG; the trailing click is suppressed so the edit sheet
-  // does not open after a drop.
-  function pressStart(event: PointerEvent) {
-    pressEvent = event;
-    pressEl = event.currentTarget as HTMLElement;
-    pressStartX = event.clientX;
-    pressStartY = event.clientY;
-    longPressFired = false;
-    window.addEventListener('pointermove', cancelOnMove);
-    pressTimer = setTimeout(() => {
-      if (onlongpressstart) {
-        longPressFired = true;
-        onlongpressstart(item, event, pressEl);
-      } else {
-        onedit(item);
-      }
-    }, 500);
-  }
-
-  function cancelOnMove(event: PointerEvent) {
-    // a wobble larger than ~8px means the user intends a scroll, not a press
-    if (
-      Math.abs(event.clientX - pressStartX) > 8 ||
-      Math.abs(event.clientY - pressStartY) > 8
-    ) {
-      pressEnd();
-    }
+  // T030: long-press opens the edit sheet — in grip mode only. In
+  // long-press-drag mode (feature-007/008) the LIST owns the gesture.
+  function pressStart() {
+    if (longPressDrag) return;
+    pressTimer = setTimeout(() => onedit(item), 500);
   }
 
   function pressEnd() {
@@ -73,7 +39,6 @@
       clearTimeout(pressTimer);
       pressTimer = undefined;
     }
-    window.removeEventListener('pointermove', cancelOnMove);
   }
 </script>
 
@@ -105,19 +70,13 @@
   />
   <button
     class="item-main"
-    class:longpress-drag={!!onlongpressstart}
-    onclick={() => {
-      if (longPressFired) {
-        longPressFired = false; // drop just finished — do not open the editor
-        return;
-      }
-      onedit(item);
-    }}
+    class:longpress-drag={longPressDrag}
+    onclick={() => onedit(item)}
     onpointerdown={pressStart}
     onpointerup={pressEnd}
     onpointerleave={pressEnd}
     oncontextmenu={(e) => {
-      if (onlongpressstart) e.preventDefault(); // Android long-press menu
+      if (longPressDrag) e.preventDefault(); // Android long-press menu
     }}
   >
     <span class="name">
@@ -183,9 +142,11 @@
   .item-row.dragging {
     position: relative;
     z-index: 2;
-    opacity: 0.9;
+    /* feature-008: picked-up rows read as 'held' — translucent, lifted */
+    opacity: 0.55;
+    transform: scale(1.03);
     border-color: var(--brand);
-    box-shadow: 0 4px 14px rgb(0 0 0 / 0.35);
+    box-shadow: 0 6px 18px rgb(0 0 0 / 0.4);
   }
   .tick {
     /* Polished custom checkbox: dark surface, brand fill + check when ticked

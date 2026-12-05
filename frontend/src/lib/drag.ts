@@ -52,3 +52,58 @@ export function scrollVelocity(
   if (fromBottom <= edge) return Math.round(maxSpeed * (1 - fromBottom / edge) * 100) / 100;
   return 0;
 }
+
+
+/** feature-008 — gap tolerance: which unticked row does a press at viewport y
+ *  belong to? Rows are checked top-to-bottom with their trailing gap included
+ *  (so a press BETWEEN two rows resolves to the row above); outside all rows
+ *  the nearest wins (handles overscroll areas). */
+export function pickRow(
+  y: number,
+  rows: { id: string; top: number; bottom: number }[],
+  gap = 14,
+): string | null {
+  for (const r of rows) {
+    if (y >= r.top - gap && y <= r.bottom + gap) return r.id;
+  }
+  let best: string | null = null;
+  let bestDist = Infinity;
+  for (const r of rows) {
+    const dist = y < r.top ? r.top - y : y > r.bottom ? y - r.bottom : 0;
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = r.id;
+    }
+  }
+  return best;
+}
+
+/** FLIP helpers — capture row tops before a preview reorder, then animate the
+ *  shift so rows SLIDE into their new spot instead of snapping. */
+export function captureTops(container: HTMLElement): Map<string, number> {
+  const map = new Map<string, number>();
+  container
+    .querySelectorAll<HTMLElement>('li[data-unticked="true"]')
+    .forEach((el) => map.set(el.dataset.id!, el.getBoundingClientRect().top));
+  return map;
+}
+
+export function animateRowShifts(
+  container: HTMLElement,
+  before: Map<string, number>,
+  excludeId: string | null,
+  durationMs = 150,
+): void {
+  container
+    .querySelectorAll<HTMLElement>('li[data-unticked="true"]')
+    .forEach((el) => {
+      const old = before.get(el.dataset.id!);
+      if (old === undefined || el.dataset.id === excludeId) return;
+      const delta = old - el.getBoundingClientRect().top;
+      if (Math.abs(delta) < 1) return;
+      el.animate(
+        [{ transform: `translateY(${delta}px)` }, { transform: 'translateY(0)' }],
+        { duration: durationMs, easing: 'ease-out' },
+      );
+    });
+}
