@@ -9,4 +9,4 @@ dist/
 *.db
 .DS_Store
 scripts_local/
-*.png
+/scratch-*.png

@@ -5,10 +5,10 @@
 #    "unable to open database file" — verified hit in practice)
 # 2. Append the service below to /opt/docker/docker-compose.yaml (the `proxy`
 #    network already exists there).
-# 2. Append the Caddy block to the Caddyfile. Validate:
+# 3. Append the Caddy block to the Caddyfile. Validate:
 #      docker exec caddy caddy validate --config /etc/caddy/Caddyfile
 #      docker compose -f /opt/docker/docker-compose.yaml config --quiet
-# 3. Bring up: docker compose -f /opt/docker/docker-compose.yaml up -d shoplist
+# 4. Bring up: docker compose -f /opt/docker/docker-compose.yaml up -d shoplist
 # 4. Remember bind-mount staleness on this host: after editing any mounted
 #    file, `docker compose up -d --force-recreate shoplist`.
 #

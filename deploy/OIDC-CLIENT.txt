@@ -1,6 +1,8 @@
-Pocket ID OIDC client "Shoplist" (values scrubbed from this public repo; the
-real issuer/client_id/callbacks live in the operator's own records)
+Pocket ID OIDC client "Shoplist" for the public repo copy of this project
+(client_id is intentionally published — a PKCE public client has no secret,
+so the id is public by design and matches config.ts / deploy env examples)
 client_id (OIDC_AUDIENCE): abac6ecf-d312-4ed1-a3f8-46e5958a0fe8
 public client, PKCE required, skipConsent: true
-callbacks at the real SSO/app URLs; dev callback http://localhost:5173
+point callbacks at the SSO/app URLs of your own deployment; dev callback
+http://localhost:5173
 no client secret exists (public client design)

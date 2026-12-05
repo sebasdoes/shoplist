@@ -31,6 +31,9 @@ Environment=SERVE_FRONTEND_DIR=/srv/static
 
 [Service]
 Restart=unless-stopped
+# podman healthcheck (image HEALTHCHECK) alone doesn't restart the unit:
+# on unhealthy, kill the container so systemd restarts it.
+HealthOnFailure=kill
 
 [Install]
 WantedBy=multi-user.target

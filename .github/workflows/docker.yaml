@@ -22,23 +22,31 @@ jobs:
 
       - name: public-repo hygiene guard
         run: |
-          # standing rule: no private domains in tracked files
+          # standing rule: no private domains in tracked files (placeholders only)
           ! grep -riE "akiha\.nl" --include="*.py" --include="*.ts" --include="*.svelte" \
-            --include="*.md" --include="*.yaml" --include="*.yml" . || {
+            --include="*.md" --include="*.yaml" --include="*.yml" --include="*.json" \
+            --include="*.txt" --include="*.html" --include="*.container" . || {
             echo "::error::private domain found in tracked files"; exit 1; }
 
       - name: server — uv pytest + ruff
-        run: |
-          pipx install uv
+        uses: astral-sh/setup-uv@v5
+      - run: |
           cd server
           uv sync --frozen
           uv run ruff check .
           uv run pytest -q
 
-      - name: frontend — vitest + tsc + build
-        run: |
+      - name: frontend — eslint/prettier/vitest/tsc/build
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: |
           cd frontend
           npm ci
+          npm run lint
+          npm run format:check
           npx vitest run
           npx tsc --noEmit
           npm run build
