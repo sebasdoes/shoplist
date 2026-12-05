@@ -7,6 +7,7 @@
     onedit,
     onqty,
     onhandledown,
+    onlongpressstart,
     dragging = false,
   }: {
     item: Item;
