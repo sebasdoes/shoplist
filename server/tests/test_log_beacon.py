@@ -57,10 +57,11 @@ def test_client_log_msg_clamped_to_500(client, caplog):
     assert len(line) == len("[client-log] ") + 500
 
 
-def test_client_log_rate_limited_after_30(client):
-    """Fixed window: 30 requests pass per 60 s window per IP; the 31st gets a
-    bare 429 + Retry-After: 60 and the beacon stays silent."""
-    for i in range(30):
+def test_client_log_rate_limited_after_limit(client):
+    """Fixed window: the limit passes per 60 s window per IP; the over-limit
+    request gets a bare 429 + Retry-After: 60 and the beacon stays silent."""
+    limit = app.main.CLIENT_LOG_RATE_LIMIT_PER_MIN
+    for i in range(limit):
         r = client.post("/api/v1/log", json={"msg": f"m{i}"})
         assert r.status_code == 200, (i, r.status_code)
     r = client.post("/api/v1/log", json={"msg": "overflow"})
@@ -71,7 +72,7 @@ def test_client_log_rate_limited_after_30(client):
 
 def test_client_log_window_resets(client):
     """A fresh window lets writes through again (fixed-window semantics)."""
-    for _ in range(30):
+    for _ in range(app.main.CLIENT_LOG_RATE_LIMIT_PER_MIN):
         assert client.post("/api/v1/log", json={"msg": "x"}).status_code == 200
     assert client.post("/api/v1/log", json={"msg": "x"}).status_code == 429
     # age every window out (time is monotonic — shift the recorded starts)
