@@ -3,9 +3,11 @@ import { logBreadcrumb } from './lib/log';
 import './app.css';
 import App from './App.svelte';
 
-// TEMPORARY probe (tick-sync verification): surface every uncaught error +
-// unhandled rejection into the server log so on-device failures are readable
-// from docker logs. Remove after verification.
+import { SW_UPDATE_CHECK_MS } from './lib/timings';
+
+// Production diagnostics: surface uncaught errors and unhandled rejections
+// into the server log (rate-limited beacon) — this is how on-device failures
+// like the trip DataCloneError became diagnosable from docker logs.
 window.addEventListener('error', (e) => {
   void logBreadcrumb(
     `window-error ${e.message} @ ${e.filename ?? '?'}:${e.lineno ?? '?'}:${e.colno ?? '?'}`,
@@ -17,7 +19,6 @@ window.addEventListener('unhandledrejection', (e) => {
     `unhandledrejection ${String(reason && reason.message ? reason.message : reason).slice(0, 300)} ${reason && reason.stack ? String(reason.stack).slice(0, 400) : ''}`,
   );
 });
-import { SW_UPDATE_CHECK_MS } from './lib/timings';
 
 // FR-013: precached app shell, updated in the background WITHOUT reloading
 // the live page. The default virtual:pwa-register hard-reloads on

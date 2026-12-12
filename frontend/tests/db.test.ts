@@ -24,6 +24,24 @@ function makeItem(overrides: Partial<Item> = {}): Item {
   } as Item;
 }
 
+describe('enqueueOutbox reactive-entry clone guard (DataCloneError hotfix)', () => {
+  it('accepts a Proxy-wrapped entry ($state value) and stores a plain row', async () => {
+    const entry = {
+      op: 'trip',
+      trip: { id: 't-1', list_id: 'default', decisions: [{ item_id: 'i-1', outcome: 'bought' }] },
+      ts: '2026-12-12T10:00:00.000Z',
+    };
+    // Svelte 5 exposes $state values as deep Proxies; IDB cannot
+    // structured-clone Proxies (DataCloneError) — enqueueOutbox must sanitize.
+    const proxied = new Proxy(entry, {}) as Parameters<typeof db.enqueueOutbox>[0];
+    const stored = await db.enqueueOutbox(proxied);
+    expect(stored.seq).toBe(1);
+    const rows = await db.getOutbox();
+    expect(rows).toHaveLength(1);
+    expect(rows[0].op).toBe('trip');
+  });
+});
+
 describe('db (T010)', () => {
   beforeEach(async () => {
     await db.resetForTests();

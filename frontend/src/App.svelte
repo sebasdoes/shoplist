@@ -646,8 +646,6 @@
       />
     {/key}
   {/if}
-
-  $: if (tripSheetOpen) void logBreadcrumb(`trip-sheet open: ticked=${tickedItems.length} unticked=${untickedItems.length}`);
   {#if tripSheetOpen}
     <TripDoneSheet
       ticked={tickedItems}

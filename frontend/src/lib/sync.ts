@@ -107,8 +107,6 @@ type UpsertEntry = Extract<OutboxStored, { op: 'upsert_item' }>;
 async function flushOutbox(): Promise<void> {
   const entries = await db.getOutbox();
   if (entries.length === 0) return;
-  // TEMPORARY probe (tick-sync verification): outbox inventory per flush
-  void logBreadcrumb(`outbox entries=${entries.length} ops=${entries.map((e) => e.op).join(',')}`);
 
   const res = await apiPush({
     mutations: entries.map((e) => {
@@ -163,15 +161,6 @@ async function flushOutbox(): Promise<void> {
     : (res.applied?.items ?? []);
   const appliedById = new Map(appliedItems.map((a) => [a.id, a]));
   const seqsDone: number[] = [];
-  // TEMPORARY probe (tick-sync verification): echo ids vs queued entry ids
-  void logBreadcrumb(
-    `flush entries=${entries.length} echoIds=${appliedItems.map((a) => a.id).join(',')} entryIds=${entries
-      .map((e) => {
-        const loose = e as { item?: { id?: string }; list?: { id?: string }; list_id?: string };
-        return loose.item?.id ?? loose.list?.id ?? loose.list_id ?? 'n/a';
-      })
-      .join(',')}`,
-  );
 
   for (const entry of entries) {
     if (entry.op === 'trip') {
