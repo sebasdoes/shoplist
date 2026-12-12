@@ -472,7 +472,9 @@ export async function toggleTick(item: Item): Promise<void> {
 
 /** T026 — whole trip queued as ONE outbox unit (idempotent server event). */
 export async function completeTrip(decisions: TripDecision[]): Promise<string> {
-  void logBreadcrumb(`trip called decisions=${decisions.length} outcomes=${decisions.map((d) => d.outcome).join(',')}`);
+  void logBreadcrumb(
+    `trip called decisions=${decisions.length} outcomes=${decisions.map((d) => d.outcome).join(',')}`,
+  );
   if (decisions.length === 0) return '';
 
   for (const d of decisions) {
