@@ -235,13 +235,12 @@ def create_app(
     ) -> PullResponse:
         response = sync.pull(conn, request)
         _probe.info(
-            "PULL user=%s wm=%s -> items=%s lists=%s trip=%s rejected=%s",
+            "PULL user=%s wm=%s -> items=%s lists=%s history=%s",
             user.subject[:8],
             request.watermark,
-            len(response.applied.items) if response.applied else 0,
-            len(response.applied.lists) if response.applied else 0,
-            "yes" if response.trip else "no",
-            len(response.rejected or []),
+            len(response.items),
+            len(response.lists),
+            len(response.history),
         )
         return response
 
