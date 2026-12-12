@@ -471,7 +471,19 @@ export async function toggleTick(item: Item): Promise<void> {
 }
 
 /** T026 — whole trip queued as ONE outbox unit (idempotent server event). */
+// TEMPORARY probe (tick-sync verification): per-step breadcrumbs + error trap
 export async function completeTrip(decisions: TripDecision[]): Promise<string> {
+  try {
+    return await _completeTripInternal(decisions);
+  } catch (e) {
+    void logBreadcrumb(
+      `trip ERROR ${String((e as Error)?.message ?? e).slice(0, 200)} | ${(e as Error)?.stack?.slice(0, 300) ?? ''}`,
+    );
+    throw e;
+  }
+}
+
+async function _completeTripInternal(decisions: TripDecision[]): Promise<string> {
   void logBreadcrumb(
     `trip called decisions=${decisions.length} outcomes=${decisions.map((d) => d.outcome).join(',')}`,
   );
@@ -479,6 +491,7 @@ export async function completeTrip(decisions: TripDecision[]): Promise<string> {
 
   for (const d of decisions) {
     const item = await db.getItem(d.item_id);
+    void logBreadcrumb(`trip step: ${d.item_id} -> ${item ? item.name : 'NOT-FOUND'} (${d.outcome})`);
     if (!item) continue;
     if (d.outcome === 'bought') {
       await db.putItem({ ...item, status: 'completed', ticked: false, ticked_at: null });
@@ -494,7 +507,9 @@ export async function completeTrip(decisions: TripDecision[]): Promise<string> {
   // cross lists — the server rejects and rolls back otherwise).
   const firstItem = await db.getItem(decisions[0].item_id);
   const listId = firstItem?.list_id || get(activeListId) || db.DEFAULT_LIST_ID;
+  void logBreadcrumb(`trip pre-enqueue listId=${listId}`);
   await db.enqueueOutbox({ op: 'trip', trip: { id: tripId, list_id: listId, decisions }, ts: now });
+  void logBreadcrumb(`trip enqueued id=${tripId} list=${listId}`);
   void logBreadcrumb(`trip enqueued id=${tripId} list=${listId}`);
   await reloadItems();
   void requestBackgroundSync();
