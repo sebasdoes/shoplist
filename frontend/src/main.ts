@@ -7,11 +7,15 @@ import App from './App.svelte';
 // unhandled rejection into the server log so on-device failures are readable
 // from docker logs. Remove after verification.
 window.addEventListener('error', (e) => {
-  void logBreadcrumb(`window-error ${e.message} @ ${e.filename ?? '?'}:${e.lineno ?? '?'}:${e.colno ?? '?'}`);
+  void logBreadcrumb(
+    `window-error ${e.message} @ ${e.filename ?? '?'}:${e.lineno ?? '?'}:${e.colno ?? '?'}`,
+  );
 });
 window.addEventListener('unhandledrejection', (e) => {
   const reason = (e as PromiseRejectionEvent).reason;
-  void logBreadcrumb(`unhandledrejection ${String(reason && reason.message ? reason.message : reason).slice(0, 300)} ${reason && reason.stack ? String(reason.stack).slice(0, 400) : ''}`);
+  void logBreadcrumb(
+    `unhandledrejection ${String(reason && reason.message ? reason.message : reason).slice(0, 300)} ${reason && reason.stack ? String(reason.stack).slice(0, 400) : ''}`,
+  );
 });
 import { SW_UPDATE_CHECK_MS } from './lib/timings';
 
