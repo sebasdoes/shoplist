@@ -163,6 +163,10 @@ async function flushOutbox(): Promise<void> {
     : (res.applied?.items ?? []);
   const appliedById = new Map(appliedItems.map((a) => [a.id, a]));
   const seqsDone: number[] = [];
+  // TEMPORARY probe (tick-sync verification): echo ids vs queued entry ids
+  void logBreadcrumb(
+    `flush entries=${entries.length} echoIds=${appliedItems.map((a) => a.id).join(',')} entryIds=${entries.map((e) => (e.op === 'upsert_item' || e.op === 'trip' || e.op === 'create_list' ? e.item?.id ?? e.list?.id ?? e.list_id : 'n/a')).join(',')}`,
+  );
 
   for (const entry of entries) {
     if (entry.op === 'trip') {
