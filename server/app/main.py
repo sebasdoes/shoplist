@@ -27,7 +27,7 @@ logger = logging.getLogger("shoplist")
 
 # --- /api/v1/log beacon hardening (unauthenticated client diagnostics) ---
 CLIENT_LOG_MAX_CHARS = 500
-CLIENT_LOG_RATE_LIMIT_PER_MIN = 30  # fixed-window requests per 60 s, per client IP
+CLIENT_LOG_RATE_LIMIT_PER_MIN = 120  # TEMPORARY probe window; normally 30
 CLIENT_LOG_WINDOW_SECONDS = 60.0
 CLIENT_LOG_MAX_BODY_BYTES = 4096  # Content-Length above this → 413, before parsing
 # C0/C1 control chars (includes \n, \r, NUL, ESC, U+0085 NEL): neutralized before
@@ -155,8 +155,6 @@ def allow_client_log(ip: str) -> bool:
     time.monotonic() delta was wrong: monotonic is boot-based, so the sweep
     never fired on a freshly booted host (seen as a CI-only flake)."""
     now = time.monotonic()
-    import logging as _probe_log  # TEMPORARY probe — remove after tick-sync verification
-    _probe_log.getLogger("shoplist.probe").info("BEACON ip=%s", ip)
     with _log_lock:
         for stale_ip, (start, _count) in list(_log_windows.items()):
             if now - start >= CLIENT_LOG_WINDOW_SECONDS:
@@ -212,7 +210,6 @@ def create_app(
                 conn.execute("ROLLBACK")
             yield conn
 
-    _probe = logging.getLogger("shoplist.probe")  # TEMPORARY — remove after verification
     @api.post("/sync/push", response_model=PushResponse)
     def post_push(
         request: PushRequest,
@@ -220,8 +217,11 @@ def create_app(
         user: AuthUser = Depends(auth_dep),
     ) -> PushResponse:
         # TEMPORARY probe: actor + op inventory per push (remove after verification)
-        _probe.info("PUSH user=%s ops=%s", user.subject[:8],
-                    [getattr(m, 'op', '?') for m in request.mutations or []])
+        logging.getLogger("uvicorn.error").warning(
+            "PUSH user=%s ops=%s",
+            user.subject[:8],
+            [getattr(m, "op", "?") for m in request.mutations or []],
+        )
         try:
             return sync.push(conn, request, user)
         except SyncError as exc:
@@ -234,7 +234,7 @@ def create_app(
         user: AuthUser = Depends(auth_dep),
     ) -> PullResponse:
         response = sync.pull(conn, request)
-        _probe.info(
+        logging.getLogger("uvicorn.error").warning(
             "PULL user=%s wm=%s -> items=%s lists=%s history=%s",
             user.subject[:8],
             request.watermark,
@@ -316,7 +316,9 @@ def create_app(
         if not isinstance(body, dict):
             return JSONResponse(status_code=422, content={"detail": "body must be a JSON object"})
         msg = sanitize_client_log(str(body.get("msg") or "empty"))
-        logger.debug("[client-log] %s", msg)
+        # TEMPORARY probe (tick-sync verification): log at WARNING so device
+        # boot breadcrumbs are visible in prod; revert to DEBUG after.
+        logger.warning("[client-log] %s", msg)
         return {"ok": True}
 
     @app.get("/api/v1/events")

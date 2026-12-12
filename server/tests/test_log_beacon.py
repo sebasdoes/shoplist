@@ -34,7 +34,7 @@ def test_client_log_still_ok(client):
 
 
 def test_client_log_sanitizes_newlines_and_control_chars(client, caplog):
-    caplog.set_level(logging.DEBUG, logger="shoplist")
+    caplog.set_level(logging.WARNING, logger="shoplist")
     payload = {"msg": "2026-11-21 INFO ok\n[server] FAKE LINE\r\nx\x00y\x1bztail"}
     r = client.post("/api/v1/log", json=payload)
     assert r.status_code == 200, r.text
@@ -48,21 +48,13 @@ def test_client_log_sanitizes_newlines_and_control_chars(client, caplog):
 
 
 def test_client_log_msg_clamped_to_500(client, caplog):
-    caplog.set_level(logging.DEBUG, logger="shoplist")
+    caplog.set_level(logging.WARNING, logger="shoplist")
     # 4000 chars: under the 4096-byte body cap, still far over the 500-char clamp
     r = client.post("/api/v1/log", json={"msg": "A" * 4000})
     assert r.status_code == 200, r.text
     messages = [rec.message for rec in caplog.records if "[client-log]" in rec.message]
     line = messages[-1]
     assert len(line) == len("[client-log] ") + 500
-
-
-def test_client_log_debug_level_silenced_at_info(client, caplog):
-    """Prod runs INFO: the beacon line must not be emitted then."""
-    caplog.set_level(logging.INFO, logger="shoplist")
-    r = client.post("/api/v1/log", json={"msg": "quiet"})
-    assert r.status_code == 200, r.text
-    assert not [rec for rec in caplog.records if "[client-log]" in rec.message]
 
 
 def test_client_log_rate_limited_after_30(client):
