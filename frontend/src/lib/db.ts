@@ -226,9 +226,16 @@ export const putLists = listsCrud.putMany;
 // ---- outbox (queue order = seq order; mutations persist BEFORE network) ----
 
 export async function enqueueOutbox(entry: OutboxEntry): Promise<OutboxStored> {
+  // feature-009 hotfix: callers may hand in Svelte 5 $state values (reactive
+  // proxies from component state, e.g. the trip sheet's decisions array).
+  // Proxies are NOT structured-cloneable — IDBObjectStore.add throws
+  // DataCloneError and the mutation is silently lost (trip done on-device,
+  // verified by breadcrumb trap). The entry shape is strings/numbers/arrays
+  // only, so a JSON round-trip is lossless and yields plain objects.
+  const plain = JSON.parse(JSON.stringify(entry)) as OutboxEntry;
   const db = await initDb();
-  const seq = await db.add('outbox', entry as OutboxStored);
-  return { ...entry, seq } as OutboxStored;
+  const seq = await db.add('outbox', plain as OutboxStored);
+  return { ...plain, seq } as OutboxStored;
 }
 
 /** All queued entries in enqueue order. */
