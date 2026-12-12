@@ -165,7 +165,12 @@ async function flushOutbox(): Promise<void> {
   const seqsDone: number[] = [];
   // TEMPORARY probe (tick-sync verification): echo ids vs queued entry ids
   void logBreadcrumb(
-    `flush entries=${entries.length} echoIds=${appliedItems.map((a) => a.id).join(',')} entryIds=${entries.map((e) => (e.op === 'upsert_item' || e.op === 'trip' || e.op === 'create_list' ? e.item?.id ?? e.list?.id ?? e.list_id : 'n/a')).join(',')}`,
+    `flush entries=${entries.length} echoIds=${appliedItems.map((a) => a.id).join(',')} entryIds=${entries
+      .map((e) => {
+        const loose = e as { item?: { id?: string }; list?: { id?: string }; list_id?: string };
+        return loose.item?.id ?? loose.list?.id ?? loose.list_id ?? 'n/a';
+      })
+      .join(',')}`,
   );
 
   for (const entry of entries) {
