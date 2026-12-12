@@ -491,7 +491,9 @@ async function _completeTripInternal(decisions: TripDecision[]): Promise<string>
 
   for (const d of decisions) {
     const item = await db.getItem(d.item_id);
-    void logBreadcrumb(`trip step: ${d.item_id} -> ${item ? item.name : 'NOT-FOUND'} (${d.outcome})`);
+    void logBreadcrumb(
+      `trip step: ${d.item_id} -> ${item ? item.name : 'NOT-FOUND'} (${d.outcome})`,
+    );
     if (!item) continue;
     if (d.outcome === 'bought') {
       await db.putItem({ ...item, status: 'completed', ticked: false, ticked_at: null });
