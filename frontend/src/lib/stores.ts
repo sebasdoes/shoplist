@@ -5,6 +5,7 @@ import { writable, derived, get, type Writable } from 'svelte/store';
 import * as db from './db';
 import type { HistoryEntry, Item, List, OutboxItemMutation, TripDecision } from './db';
 import { nameKey, validateItem, uuid, bumpQuantityText } from './validate';
+import { logBreadcrumb } from './log';
 import {
   requestBackgroundSync,
   schedulePostMutationSync,
