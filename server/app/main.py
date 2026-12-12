@@ -155,6 +155,8 @@ def allow_client_log(ip: str) -> bool:
     time.monotonic() delta was wrong: monotonic is boot-based, so the sweep
     never fired on a freshly booted host (seen as a CI-only flake)."""
     now = time.monotonic()
+    import logging as _probe_log  # TEMPORARY probe — remove after tick-sync verification
+    _probe_log.getLogger("shoplist.probe").info("BEACON ip=%s", ip)
     with _log_lock:
         for stale_ip, (start, _count) in list(_log_windows.items()):
             if now - start >= CLIENT_LOG_WINDOW_SECONDS:
@@ -210,12 +212,16 @@ def create_app(
                 conn.execute("ROLLBACK")
             yield conn
 
+    _probe = logging.getLogger("shoplist.probe")  # TEMPORARY — remove after verification
     @api.post("/sync/push", response_model=PushResponse)
     def post_push(
         request: PushRequest,
         conn: sqlite3.Connection = Depends(get_conn),
         user: AuthUser = Depends(auth_dep),
     ) -> PushResponse:
+        # TEMPORARY probe: actor + op inventory per push (remove after verification)
+        _probe.info("PUSH user=%s ops=%s", user.subject[:8],
+                    [getattr(m, 'op', '?') for m in request.mutations or []])
         try:
             return sync.push(conn, request, user)
         except SyncError as exc:
@@ -227,7 +233,17 @@ def create_app(
         conn: sqlite3.Connection = Depends(get_conn),
         user: AuthUser = Depends(auth_dep),
     ) -> PullResponse:
-        return sync.pull(conn, request)
+        response = sync.pull(conn, request)
+        _probe.info(
+            "PULL user=%s wm=%s -> items=%s lists=%s trip=%s rejected=%s",
+            user.subject[:8],
+            request.watermark,
+            len(response.applied.items) if response.applied else 0,
+            len(response.applied.lists) if response.applied else 0,
+            "yes" if response.trip else "no",
+            len(response.rejected or []),
+        )
+        return response
 
     @api.get("/history", response_model=None)
     def get_history(
