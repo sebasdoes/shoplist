@@ -471,6 +471,7 @@ export async function toggleTick(item: Item): Promise<void> {
 
 /** T026 — whole trip queued as ONE outbox unit (idempotent server event). */
 export async function completeTrip(decisions: TripDecision[]): Promise<string> {
+  void logBreadcrumb(`trip called decisions=${decisions.length} outcomes=${decisions.map((d) => d.outcome).join(',')}`);
   if (decisions.length === 0) return '';
 
   for (const d of decisions) {
@@ -491,6 +492,7 @@ export async function completeTrip(decisions: TripDecision[]): Promise<string> {
   const firstItem = await db.getItem(decisions[0].item_id);
   const listId = firstItem?.list_id || get(activeListId) || db.DEFAULT_LIST_ID;
   await db.enqueueOutbox({ op: 'trip', trip: { id: tripId, list_id: listId, decisions }, ts: now });
+  void logBreadcrumb(`trip enqueued id=${tripId} list=${listId}`);
   await reloadItems();
   void requestBackgroundSync();
   schedulePostMutationSync();

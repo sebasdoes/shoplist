@@ -107,6 +107,8 @@ type UpsertEntry = Extract<OutboxStored, { op: 'upsert_item' }>;
 async function flushOutbox(): Promise<void> {
   const entries = await db.getOutbox();
   if (entries.length === 0) return;
+  // TEMPORARY probe (tick-sync verification): outbox inventory per flush
+  void logBreadcrumb(`outbox entries=${entries.length} ops=${entries.map((e) => e.op).join(',')}`);
 
   const res = await apiPush({
     mutations: entries.map((e) => {
